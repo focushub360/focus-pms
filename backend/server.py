@@ -2,6 +2,7 @@
 FastAPI backend with MongoDB. All routes under /api."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import os
@@ -25,7 +26,7 @@ from auth import (
     create_access_token, get_current_user, hash_password, require_any_permission, require_permission,
     set_db, verify_password,
 )
-from email_service import send_invite_email, send_password_reset_email
+from email_service import send_invite_email, send_password_otp_email, send_password_reset_email
 from permissions_catalog import PERMISSIONS
 from seed import run_seed, seed_kpis
 from core import audit, client, db, now_iso
@@ -138,6 +139,22 @@ class RequestResetIn(BaseModel):
 
 class ResetPasswordIn(BaseModel):
     token: str
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class RequestOtpIn(BaseModel):
+    email: EmailStr
+    mobile: str = Field(min_length=6, max_length=30)
+
+
+class VerifyOtpIn(BaseModel):
+    email: EmailStr
+    otp: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+
+class ResetWithOtpIn(BaseModel):
+    email: EmailStr
+    otp: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
     new_password: str = Field(min_length=8, max_length=128)
 
 
@@ -357,6 +374,107 @@ async def reset_password(payload: ResetPasswordIn):
         {"$set": {"password_hash": hash_password(payload.new_password), "must_change_password": False, "updated_at": now_iso()}},
     )
     await db.password_resets.update_one({"token": payload.token}, {"$set": {"status": "used", "used_at": now_iso()}})
+    return {"ok": True}
+
+
+def _otp_hash(email: str, otp: str) -> str:
+    return hashlib.sha256(f"{email.lower().strip()}:{otp.strip()}".encode("utf-8")).hexdigest()
+
+
+def _norm_phone(val: Optional[str]) -> str:
+    digits = re.sub(r"\D", "", val or "")
+    return digits[-10:] if len(digits) > 10 else digits
+
+
+@api.post("/auth/request-otp")
+async def request_otp(payload: RequestOtpIn):
+    email = payload.email.lower().strip()
+    inp_mobile = _norm_phone(payload.mobile)
+    user = await db.users.find_one({"email": email})
+    if not user or not user.get("is_active", True) or user.get("is_archived"):
+        raise HTTPException(status_code=404, detail="No active user account found for this email.")
+
+    reg_mobile = _norm_phone(user.get("mobile"))
+    if not reg_mobile:
+        raise HTTPException(
+            status_code=400,
+            detail="No mobile number is registered on this account. Contact your administrator.",
+        )
+    if len(inp_mobile) < 6 or inp_mobile != reg_mobile:
+        raise HTTPException(status_code=400, detail="Mobile number does not match this registered email.")
+
+    otp = f"{pysecrets.randbelow(1000000):06d}"
+    await db.password_otps.update_many(
+        {"email": email, "status": "pending"},
+        {"$set": {"status": "superseded", "updated_at": now_iso()}},
+    )
+    await db.password_otps.insert_one({
+        "id": str(uuid.uuid4()),
+        "email": email,
+        "user_id": user["id"],
+        "otp_hash": _otp_hash(email, otp),
+        "attempts": 0,
+        "max_attempts": 5,
+        "created_at": now_iso(),
+        "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+        "status": "pending",
+    })
+    await send_password_otp_email(to=user["email"], name=user["name"], otp=otp)
+    return {"ok": True, "message": "OTP sent to your registered email"}
+
+
+async def _validate_otp_record(email: str, otp: str) -> dict:
+    clean_email = email.lower().strip()
+    matches = [
+        r async for r in db.password_otps.find(
+            {"email": clean_email, "status": "pending"},
+            {"_id": 0},
+        ).sort("created_at", -1).limit(1)
+    ]
+    rec = matches[0] if matches else None
+    if not rec:
+        raise HTTPException(status_code=400, detail="Invalid or expired OTP")
+    if datetime.fromisoformat(rec["expires_at"]) < datetime.now(timezone.utc):
+        await db.password_otps.update_one({"id": rec["id"]}, {"$set": {"status": "expired"}})
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new OTP.")
+    if rec.get("attempts", 0) >= rec.get("max_attempts", 5):
+        await db.password_otps.update_one({"id": rec["id"]}, {"$set": {"status": "locked"}})
+        raise HTTPException(status_code=400, detail="Too many failed attempts. Please request a new OTP.")
+    if rec.get("otp_hash") != _otp_hash(clean_email, otp):
+        next_attempts = int(rec.get("attempts", 0)) + 1
+        upd = {"attempts": next_attempts}
+        if next_attempts >= rec.get("max_attempts", 5):
+            upd["status"] = "locked"
+        await db.password_otps.update_one({"id": rec["id"]}, {"$set": upd})
+        raise HTTPException(status_code=400, detail="Incorrect OTP. Please check your email and try again.")
+    return rec
+
+
+@api.post("/auth/verify-otp")
+async def verify_otp(payload: VerifyOtpIn):
+    await _validate_otp_record(payload.email, payload.otp)
+    return {"ok": True}
+
+
+@api.post("/auth/reset-with-otp")
+async def reset_with_otp(payload: ResetWithOtpIn):
+    rec = await _validate_otp_record(payload.email, payload.otp)
+    user = await db.users.find_one({"id": rec["user_id"]})
+    if not user or not user.get("is_active", True):
+        raise HTTPException(status_code=400, detail="Account not active")
+    await db.users.update_one(
+        {"id": rec["user_id"]},
+        {"$set": {
+            "password_hash": hash_password(payload.new_password),
+            "must_change_password": False,
+            "updated_at": now_iso(),
+        }},
+    )
+    await db.password_otps.update_one(
+        {"id": rec["id"]},
+        {"$set": {"status": "used", "used_at": now_iso()}},
+    )
+    await audit(user, "PASSWORD_RESET_OTP", "user", user["id"], {})
     return {"ok": True}
 
 

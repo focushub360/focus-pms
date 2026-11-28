@@ -26,6 +26,7 @@ INDEX_SPECIFICATIONS = [
     ("invitations", [("email", 1)], {"name": "idx_invitations_email"}),
     ("password_resets", [("token", 1)], {"unique": True, "name": "idx_password_resets_token_unique"}),
     ("password_resets", [("email", 1)], {"name": "idx_password_resets_email"}),
+    ("password_otps", [("email", 1), ("status", 1)], {"name": "idx_password_otps_email_status"}),
 
     # Audit Logs (high volume query/sort)
     ("audit_logs", [("at", -1)], {"name": "idx_audit_logs_at_desc"}),

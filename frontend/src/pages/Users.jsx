@@ -23,6 +23,7 @@ export default function Users() {
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState(DEFAULT_FORM);
+  const [saving, setSaving] = useState(false);
   const [inviteLink, setInviteLink] = useState("");
   const [showAll, setShowAll] = useState(false);
   const visibleUsers = users.filter((u) => showAll || (u.is_active && !u.is_test && !u.is_duplicate));
@@ -54,19 +55,30 @@ export default function Users() {
 
   const save = async (e) => {
     e.preventDefault();
+    if (saving) return;
+    setSaving(true);
     try {
+      let newInvite = "";
       if (editing) {
         await api.patch(`/users/${editing.id}`, form);
-        toast.success("User updated");
+        toast.success("User successfully updated");
       } else {
         const r = await api.post("/users", form);
-        toast.success(r.data.email_sent ? "Invitation sent" : "User created (email pending)");
-        setInviteLink(r.data.invite_link);
+        newInvite = r.data?.invite_link || "";
+        toast.success(
+          r.data?.email_sent
+            ? "User created successfully & invitation sent to email"
+            : "User created successfully"
+        );
       }
+      setShowForm(false);
+      resetForm();
+      if (newInvite) setInviteLink(newInvite);
       await load();
-      if (editing) { setShowForm(false); resetForm(); }
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Failed to save");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -252,8 +264,10 @@ export default function Users() {
             </div>
 
             <div className="mt-6 flex justify-end gap-3">
-              <button type="button" onClick={() => { setShowForm(false); resetForm(); }} className="fe-btn-secondary">Cancel</button>
-              <button type="submit" className="fe-btn-primary" data-testid="f-submit">{editing ? "Save changes" : "Create & invite"}</button>
+              <button type="button" disabled={saving} onClick={() => { setShowForm(false); resetForm(); }} className="fe-btn-secondary">Cancel</button>
+              <button type="submit" disabled={saving} className="fe-btn-primary disabled:opacity-60" data-testid="f-submit">
+                {saving ? (editing ? "Saving…" : "Creating…") : (editing ? "Save changes" : "Create & invite")}
+              </button>
             </div>
           </form>
         </div>

@@ -1,12 +1,15 @@
-"""Transactional email service supporting Resend API and Emergent integration proxy.
+"""Transactional email service supporting Google/Standard SMTP, Resend API and Emergent proxy.
 Preserves strict safety guardrails against phishing and malicious links.
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import os
 import re
+import smtplib
+from email.message import EmailMessage
 from html import escape
 from html.parser import HTMLParser
 from urllib.parse import urlparse
@@ -19,6 +22,12 @@ logger = logging.getLogger("focus-pms.email")
 EMAIL_BASE_URL = os.environ.get("INTEGRATION_PROXY_URL", "https://integrations.emergentagent.com").rstrip("/")
 EMERGENT_EMAIL_KEY = os.environ.get("EMERGENT_EMAIL_KEY", "")
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
+
+SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587") or "587")
+SMTP_USER = os.environ.get("SMTP_USER", "").strip()
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "").strip()
+SMTP_USE_TLS = os.environ.get("SMTP_USE_TLS", "true").strip().lower() in ("1", "true", "yes")
 
 EMAIL_FROM_NAME = os.environ.get("EMAIL_FROM_NAME", "Focus Engineering PMS")
 EMAIL_FROM_ADDRESS = os.environ.get("EMAIL_FROM_ADDRESS", "onboarding@resend.dev")
@@ -102,10 +111,80 @@ def _assert_safe_email(subject: str, html: str) -> None:
                 raise ValueError(f"Anchor text {m.group(1)!r} ≠ real {real!r} (G3)")
 
 
+def _send_smtp_sync(
+    *,
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    use_tls: bool,
+    from_addr: str,
+    to: str,
+    subject: str,
+    html: str,
+    reply_to: str | None = None,
+) -> None:
+    msg = EmailMessage()
+    msg["From"] = f"{EMAIL_FROM_NAME} <{from_addr}>"
+    msg["To"] = to
+    msg["Subject"] = subject
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    msg.set_content("This email requires an HTML-capable email client.")
+    msg.add_alternative(html, subtype="html")
+
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=20) as smtp:
+            smtp.login(user, password)
+            smtp.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=20) as smtp:
+            smtp.ehlo()
+            if use_tls:
+                smtp.starttls()
+                smtp.ehlo()
+            smtp.login(user, password)
+            smtp.send_message(msg)
+
+
 async def send_email(*, to: str, subject: str, html: str, reply_to: str | None = None) -> str | None:
     _assert_safe_email(subject, html)
 
-    # 1. Direct Resend API
+    smtp_host = os.environ.get("SMTP_HOST", SMTP_HOST).strip()
+    smtp_port = int(os.environ.get("SMTP_PORT", str(SMTP_PORT)) or "587")
+    smtp_user = os.environ.get("SMTP_USER", SMTP_USER).strip()
+    smtp_password = os.environ.get("SMTP_PASSWORD", SMTP_PASSWORD).strip()
+    smtp_use_tls = os.environ.get("SMTP_USE_TLS", "true" if SMTP_USE_TLS else "false").strip().lower() in ("1", "true", "yes")
+
+    # 1. Google / Standard SMTP
+    if smtp_host and smtp_user and smtp_password:
+        from_addr = os.environ.get("EMAIL_FROM_ADDRESS", EMAIL_FROM_ADDRESS).strip()
+        if not from_addr or from_addr == "onboarding@resend.dev":
+            from_addr = smtp_user
+        try:
+            await asyncio.to_thread(
+                _send_smtp_sync,
+                host=smtp_host,
+                port=smtp_port,
+                user=smtp_user,
+                password=smtp_password,
+                use_tls=smtp_use_tls,
+                from_addr=from_addr,
+                to=to,
+                subject=subject,
+                html=html,
+                reply_to=reply_to or EMAIL_REPLY_TO,
+            )
+            logger.info("Email sent via SMTP (%s) to %s", smtp_host, to)
+            return f"smtp-{to}"
+        except smtplib.SMTPAuthenticationError as e:
+            logger.error("SMTP authentication failed for %s: %s", smtp_user, e)
+            raise HTTPException(status_code=502, detail="SMTP authentication failed. Verify Gmail address and 16-character App Password.")
+        except Exception as e:
+            logger.error("SMTP email send failed: %s", e)
+            raise HTTPException(status_code=502, detail=f"Failed to send email via SMTP: {e}")
+
+    # 2. Direct Resend API
     if RESEND_API_KEY:
         resend_payload = {
             "from": f"{EMAIL_FROM_NAME} <{EMAIL_FROM_ADDRESS}>",
@@ -217,3 +296,16 @@ async def send_password_reset_email(*, to: str, name: str, token: str) -> str | 
     )
     logger.info("Password reset token generated for %s: %s", to, link)
     return await send_email(to=to, subject="Reset your TaskBoard password", html=_wrap("Password reset", inner))
+
+
+async def send_password_otp_email(*, to: str, name: str, otp: str) -> str | None:
+    inner = (
+        f'<p>Hi {escape(name)},</p>'
+        f'<p>Use the verification code below on the TaskBoard Forgot Password screen to reset your password. This OTP expires in <strong>10 minutes</strong>.</p>'
+        f'<div style="margin:24px 0;padding:16px 24px;background:#F1F5F9;border:1px solid #CBD5E1;border-radius:8px;text-align:center;">'
+        f'<span style="font-size:28px;font-weight:bold;letter-spacing:8px;color:#262262;">{escape(otp)}</span>'
+        f'</div>'
+        f'<p style="font-size:12px;color:#64748B;">If you did not request a password reset, you can safely ignore this email.</p>'
+    )
+    logger.info("Password reset OTP generated for %s", to)
+    return await send_email(to=to, subject="Your TaskBoard password reset OTP", html=_wrap("Password Reset OTP", inner))

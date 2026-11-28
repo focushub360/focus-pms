@@ -188,6 +188,15 @@ class FakeCollection:
             return type("Res", (), {"matched_count": 0, "modified_count": 1})()
         return type("Res", (), {"matched_count": 0, "modified_count": 0})()
 
+    async def update_many(self, flt: dict, upd: dict):
+        matched = 0
+        for d in self.docs:
+            if _match(d, flt):
+                if "$set" in upd:
+                    d.update(copy.deepcopy(upd["$set"]))
+                matched += 1
+        return type("Res", (), {"matched_count": matched, "modified_count": matched})()
+
     async def replace_one(self, flt: dict, doc: dict, upsert: bool = False):
         for i, d in enumerate(self.docs):
             if _match(d, flt):
