@@ -223,6 +223,14 @@ async def run_migrations(db) -> None:
         {"key": "kpi_thresholds"},
         {"$setOnInsert": {"key": "kpi_thresholds", "achieved": 100, "on_track": 80, "at_risk": 60}},
         upsert=True)
+    # Remove any persisted preloaded/system sample calendar records while preserving genuine employee-created activities
+    await db.activities.delete_many({
+        "$or": [
+            {"system": True},
+            {"id": {"$regex": "^(proto-|rel-|sys-fr-|sys-dsm-)"}},
+            {"title": "Fortnightly Performance Review", "created_by": {"$in": [None, ""]}},
+        ]
+    })
 
 
 async def seed_kpis(db, only_user_id: str | None = None) -> None:

@@ -18,7 +18,6 @@ import ActionChecklist from "@/components/calendar/ActionChecklist";
 import { WeekView, DayView, AgendaView, YearView } from "@/components/calendar/Views";
 import EventDialog from "@/components/calendar/EventDialog";
 import { rangeFor, step, title, todayKey, keyOf } from "@/components/calendar/utils";
-import { AUTOMOTIVE_PROTOTYPE_EVENTS, getRelativeDemoEvents } from "@/components/calendar/demoData";
 
 const GOOGLE_VIEWS = ["month", "week", "day", "agenda"];
 
@@ -28,16 +27,10 @@ export default function CalendarPage() {
   // Google Calendar View Mode
   const [view, setView] = useState("month");
 
-  // Default anchor & selected date: Default to Nov 14, 2026 to show prototype data, or current month
-  const [anchor, setAnchor] = useState(() => {
-    const t = todayKey();
-    return t.startsWith("2026-11") ? t : "2026-11-14";
-  });
+  // Default anchor & selected date to current IST date
+  const [anchor, setAnchor] = useState(() => todayKey());
 
-  const [selectedDate, setSelectedDate] = useState(() => {
-    const t = todayKey();
-    return t.startsWith("2026-11") ? t : "2026-11-14";
-  });
+  const [selectedDate, setSelectedDate] = useState(() => todayKey());
 
   // Search & Filters
   const [searchQuery, setSearchQuery] = useState("");
@@ -96,27 +89,18 @@ export default function CalendarPage() {
     loadSubmissions();
   }, [loadSubmissions]);
 
-  // Combine backend events + prototype events + custom items (memoized)
+  // Combine backend events + locally added tasks (memoized, no preloaded sample events)
   const allEvents = useMemo(() => {
     const map = new Map();
 
-    // 1. Prototype events from automotive operations demo
-    AUTOMOTIVE_PROTOTYPE_EVENTS.forEach((e) => map.set(e.id, { ...e }));
-
-    // 2. Fallback relative events if viewing outside Nov 2026
-    const today = todayKey();
-    if (!anchor.startsWith("2026-11")) {
-      getRelativeDemoEvents(today).forEach((e) => map.set(e.id, { ...e }));
-    }
-
-    // 3. Backend events
+    // 1. Backend events (includes recurring Daily Sales Meet + saved employee activities)
     (backendEvents || []).forEach((e) => map.set(e.id, { ...e }));
 
-    // 4. Custom tasks created locally
+    // 2. Optimistic custom tasks created locally
     customTasks.forEach((e) => map.set(e.id, { ...e }));
 
     return Array.from(map.values());
-  }, [backendEvents, customTasks, anchor]);
+  }, [backendEvents, customTasks]);
 
   // Fast filtered events
   const filteredEvents = useMemo(() => {
@@ -138,16 +122,18 @@ export default function CalendarPage() {
     });
   }, [allEvents, activityTypeFilter, searchQuery]);
 
-  // High-performance O(1) day lookup mapping (eliminates lag across all 42 calendar cells)
+  // High-performance O(1) day lookup mapping in IST timezone
   const eventsByDay = useMemo(() => {
     const map = {};
     for (const e of filteredEvents) {
-      const s = (e.start_at || "").slice(0, 10);
-      const en = (e.end_at || s).slice(0, 10);
+      const s = e.start_at ? keyOf(e.start_at) : "";
+      if (!s) continue;
+      const en = e.end_at ? keyOf(e.end_at) : s;
       if (!map[s]) map[s] = [];
       map[s].push(e);
-      if (en !== s && !map[en]) {
-        map[en] = [e];
+      if (en !== s) {
+        if (!map[en]) map[en] = [];
+        map[en].push(e);
       }
     }
     return map;

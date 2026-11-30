@@ -26,8 +26,14 @@ def full_view(user: dict) -> bool:
     return bool(user.get("is_super_admin")) or has_permission(user, "HOD_VIEW")
 
 
+def is_second_saturday(d: date) -> bool:
+    """Return True when calendar date `d` is the 2nd Saturday of its month."""
+    return d.weekday() == 5 and ((d.day - 1) // 7) + 1 == 2
+
+
 def is_working_day(d: date) -> bool:
-    return d.weekday() < 5 or (d.weekday() == 5 and not 8 <= d.day <= 14)
+    """Working days are Mon-Sat excluding the 2nd Saturday (Sunday is off)."""
+    return d.weekday() < 5 or (d.weekday() == 5 and not is_second_saturday(d))
 
 
 def ist_dt(d: date, h: int, m: int) -> str:
@@ -38,13 +44,17 @@ def system_events(start: date, end: date) -> list[dict]:
     out, d = [], start
     while d <= end:
         if is_working_day(d):
-            out.append({"id": f"sys-dsm-{d}", "title": "Daily Sales Meeting", "activity_type": "Meeting", "start_at": ist_dt(d, 10, 0),
-                        "end_at": ist_dt(d, 10, 30), "visibility": "TEAM", "status": "Planned", "system": True,
-                        "notes": "Mon–Sat (except 2nd Saturday), 10:00–10:30 AM IST"})
-        if d.day in (2, 16):
-            out.append({"id": f"sys-fr-{d}", "title": "Fortnightly Performance Review", "activity_type": "Meeting", "start_at": ist_dt(d, 11, 0),
-                        "end_at": ist_dt(d, 12, 0), "visibility": "TEAM", "status": "Planned", "system": True,
-                        "notes": "Held on the 2nd and 16th of every month"})
+            out.append({
+                "id": f"sys-dsm-{d}",
+                "title": "Daily Sales Meet",
+                "activity_type": "Meeting",
+                "start_at": ist_dt(d, 10, 0),
+                "end_at": ist_dt(d, 10, 30),
+                "visibility": "TEAM",
+                "status": "Planned",
+                "system": True,
+                "notes": "Mon–Sat (except 2nd Saturday), 10:00–10:30 AM IST",
+            })
         d += timedelta(days=1)
     return out
 

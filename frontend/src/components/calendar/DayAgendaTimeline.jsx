@@ -1,6 +1,6 @@
 import React from "react";
 import { Plus, Clock, MapPin, CheckCircle2, ChevronRight, Calendar as CalendarIcon } from "lucide-react";
-import { formatDayHeader, timeOf } from "./utils";
+import { formatDayHeader, keyOf, timeOf } from "./utils";
 
 const TYPE_STYLES = {
   Appointment: "bg-teal-50 text-teal-700 border-teal-200",
@@ -23,9 +23,9 @@ export default function DayAgendaTimeline({
   // Filter events on selectedDate and sort chronologically
   const dayEvents = (events || [])
     .filter((e) => {
-      const s = (e.start_at || "").slice(0, 10);
-      const en = (e.end_at || "").slice(0, 10);
-      return s <= selectedDate && en >= selectedDate;
+      const s = e.start_at ? keyOf(e.start_at) : "";
+      const en = e.end_at ? keyOf(e.end_at) : s;
+      return s && s <= selectedDate && en >= selectedDate;
     })
     .sort((a, b) => (a.start_at || "").localeCompare(b.start_at || ""));
 

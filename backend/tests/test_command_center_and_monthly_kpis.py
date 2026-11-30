@@ -608,6 +608,34 @@ async def run_tests():
         assert vijay_sheet_after.json()["overall_score"] == vijay_score_before
         assert "DAILY_TASK_PROGRESS_SUBMITTED" in {l["action"] for l in db.audit_logs.docs}
 
+        # 14. Calendar Default Cleanup & Daily Sales Meet Recurrence + 2nd Saturday Off Day
+        # Seed stale system/proto records plus a genuine employee activity, then verify cleanup
+        await db.activities.insert_one({"id": "proto-old-1", "title": "Test drive - Old", "activity_type": "Appointment", "start_at": "2026-11-14T10:00:00+00:00", "end_at": "2026-11-14T11:00:00+00:00", "assigned_to": "u-vijay"})
+        await db.activities.insert_one({"id": "sys-fr-2026-11-02", "title": "Fortnightly Performance Review", "activity_type": "Meeting", "start_at": "2026-11-02T05:30:00+00:00", "end_at": "2026-11-02T06:30:00+00:00", "system": True})
+        from seed import run_migrations
+        await run_migrations(db)
+        remaining_ids = {d["id"] for d in db.activities.docs}
+        assert "proto-old-1" not in remaining_ids and "sys-fr-2026-11-02" not in remaining_ids
+        assert tid1 in remaining_ids, "Genuine employee-created activity must be preserved"
+
+        # Check Nov 2026, Dec 2026, Jan 2027, and future month (e.g. Aug 2027 where 2nd Sat = Aug 14, and May 2027 where 2nd Sat = May 8)
+        for m_start, m_end, off_2nd_sat, off_sun, on_sats in [
+            ("2026-11-01", "2026-11-30", "2026-11-14", "2026-11-15", ["2026-11-07", "2026-11-21", "2026-11-28"]),
+            ("2026-12-01", "2026-12-31", "2026-12-12", "2026-12-13", ["2026-12-05", "2026-12-19", "2026-12-26"]),
+            ("2027-01-01", "2027-01-31", "2027-01-09", "2027-01-10", ["2027-01-02", "2027-01-16", "2027-01-23", "2027-01-30"]),
+            ("2027-05-01", "2027-05-31", "2027-05-08", "2027-05-09", ["2027-05-01", "2027-05-15", "2027-05-22", "2027-05-29"]),
+        ]:
+            cal_res = await client.get(f"/api/calendar/events?start={m_start}&end={m_end}&scope=mine", headers=H(tok["vijay"]))
+            assert cal_res.status_code == 200
+            sys_ev = [e for e in cal_res.json() if e.get("system")]
+            sys_ids = {e["id"] for e in sys_ev}
+            assert all(e["title"] == "Daily Sales Meet" for e in sys_ev), f"Unexpected system events: {sys_ev}"
+            assert not any("sys-fr-" in eid for eid in sys_ids)
+            assert f"sys-dsm-{off_2nd_sat}" not in sys_ids, f"2nd Saturday {off_2nd_sat} must be off"
+            assert f"sys-dsm-{off_sun}" not in sys_ids, f"Sunday {off_sun} must be off"
+            for sat in on_sats:
+                assert f"sys-dsm-{sat}" in sys_ids, f"Working Saturday {sat} must have Daily Sales Meet"
+
     print("ALL_COMMAND_CENTER_AND_MONTHLY_KPI_TESTS_PASSED")
 
 

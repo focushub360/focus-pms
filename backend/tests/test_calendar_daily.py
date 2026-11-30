@@ -72,8 +72,9 @@ class TestCalendar:
         sid = {e["id"] for e in ev if e.get("system")}
         assert "sys-dsm-2026-11-14" not in sid and "sys-dsm-2026-11-15" not in sid
         assert "sys-dsm-2026-11-13" in sid and "sys-dsm-2026-11-21" in sid
-        assert "sys-fr-2026-11-02" in sid and "sys-fr-2026-11-16" in sid
+        assert "sys-fr-2026-11-02" not in sid and "sys-fr-2026-11-16" not in sid
         dsm = next(e for e in ev if e["id"] == "sys-dsm-2026-11-13")
+        assert dsm["title"] == "Daily Sales Meet"
         assert dsm["start_at"].startswith("2026-11-13T04:30")
 
 
