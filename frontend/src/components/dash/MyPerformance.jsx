@@ -6,6 +6,7 @@ import { KpiCard, Panel, Empty, Loading } from "./ui";
 import { TargetVsAchievement, MonthlyTrend, PipelineFunnel, ActivityPerformance, LeadTrend, Comparison } from "./Charts";
 import { KpiAchievementChart, ScorecardTable } from "./Scorecard";
 import ActualDialog from "./ActualDialog";
+import MarketingActivityPanel from "./MarketingActivityPanel";
 
 const fmtDT = (s) => (s ? new Date(s).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "—");
 
@@ -20,6 +21,7 @@ function ActionList({ title, items, render, empty, testid }) {
 export default function MyPerformance({ userId, filters }) {
   const { user } = useAuth();
   const [d, setD] = useState(null);
+  const [mkt, setMkt] = useState(null);
   const [err, setErr] = useState("");
   const [actualItem, setActualItem] = useState(null);
 
@@ -27,8 +29,18 @@ export default function MyPerformance({ userId, filters }) {
     setErr("");
     try {
       const params = { fy_code: filters.fy, ...(userId ? { user_id: userId } : {}), ...(filters.month ? { month: filters.month } : {}), ...(filters.quarter ? { quarter: filters.quarter } : {}) };
-      const r = await api.get("/dashboard/me", { params });
+      const [r, cr] = await Promise.all([
+        api.get("/dashboard/me", { params }),
+        api.get("/campaigns").catch(() => ({ data: [] })),
+      ]);
       setD(r.data);
+      const camps = cr.data || [];
+      setMkt({
+        total_campaigns: camps.length,
+        running_campaigns: camps.filter((c) => c.status === "Running").length,
+        completed_campaigns: camps.filter((c) => c.status === "Completed").length,
+        items: camps.slice(0, 12),
+      });
     } catch (e) { setErr(errMsg(e, "Could not load performance")); }
   }, [userId, filters.fy, filters.month, filters.quarter]);
   useEffect(() => { setD(null); load(); }, [load]);
@@ -75,6 +87,8 @@ export default function MyPerformance({ userId, filters }) {
           <KpiAchievementChart items={sc.items} />
         </Panel>
       </div>
+
+      <MarketingActivityPanel marketing={mkt} testid="my-marketing-section" />
 
       <Panel title="Functional KPIs" testid="functional-kpis">
         <ScorecardTable items={sc.items} functionalOnly canEnter={isSelf} onEnterActual={setActualItem} testid="functional-kpi-table" />

@@ -5,14 +5,13 @@ import { GlobalSearch, Notifications } from "@/components/HeaderTools";
 import { hasAnyPerm } from "@/lib/api";
 import {
   LayoutDashboard, Target, Briefcase, Megaphone,
-  FolderKanban, ScrollText, LogOut, UserPlus,
+  ScrollText, LogOut, UserPlus,
   CalendarDays, BarChart3, Menu, X, ChevronRight, User,
   PanelLeftClose, PanelLeftOpen
 } from "lucide-react";
 
 const NAV = [
   { to: "/app/dashboard", label: "Dashboard", icon: LayoutDashboard, perms: null },
-  { to: "/app/projects", label: "Projects", icon: FolderKanban, perms: null },
   { to: "/app/leads", label: "Leads", icon: Briefcase, perms: ["SALES_LEAD_MANAGE"] },
   { to: "/app/campaigns", label: "Marketing", icon: Megaphone, perms: ["MARKETING_CAMPAIGN_MANAGE", "MARKETING_REPORT_VIEW"] },
   { to: "/app/calendar", label: "Calendar & Activities", icon: CalendarDays, perms: null },
@@ -68,7 +67,7 @@ export default function Shell({ children }) {
   // High-frequency navigation targets for bottom tab bar on mobile
   const bottomNavItems = [
     { to: "/app/dashboard", label: "Dash", icon: LayoutDashboard },
-    { to: "/app/projects", label: "Projects", icon: FolderKanban },
+    { to: "/app/leads", label: "Leads", icon: Briefcase },
     // { to: "/app/daily-activity", label: "Daily", icon: ClipboardList },
     { to: "/app/calendar", label: "Calendar", icon: CalendarDays },
   ];

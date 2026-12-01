@@ -716,6 +716,8 @@ async def run_tests():
         cc_mkt = (await client.get("/api/command-center/executive?fy_code=FY2026-27", headers=H(tok["dj"]))).json()["marketing_activity"]
         assert cc_mkt["total_campaigns"] >= 1 and cc_mkt["running_campaigns"] >= 1
         assert any(it["id"] == camp_id and it["name"] == "Q4 Industrial Expo" for it in cc_mkt["items"])
+        camps_list = (await client.get("/api/campaigns", headers=H(tok["vijay"]))).json()
+        assert any(c["id"] == camp_id and c.get("owner_name") == "Kriti Singh" for c in camps_list)
         assert (await client.delete(f"/api/campaigns/{camp_id}", headers=H(tok["kriti"]))).status_code == 200
 
         # 15d. Calendar Edit/Delete RBAC + Missed Submission Detection, Notifications, Lock & Late Approval
@@ -748,6 +750,8 @@ async def run_tests():
         assert {m["task_id"] for m in ms.json()["missed_tasks"]} >= {ltid1, ltid2}
         missed_notifs = [n for n in db.notifications.docs if n.get("type") == "CALENDAR_MISSED"]
         assert {n["user_id"] for n in missed_notifs} >= {"u-vijay", "u-manoj", "u-kiran"}
+        manoj_notifs = (await client.get("/api/notifications", headers=H(tok["manoj"]))).json()
+        assert any(n.get("type") == "CALENDAR_MISSED" for n in manoj_notifs)
 
         # Submitting past-deadline tasks is locked (403)
         sub_locked = await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={

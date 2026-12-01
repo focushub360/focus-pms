@@ -10,7 +10,7 @@ const STAGES = [
   "Proposal Submitted", "Negotiation", "Won", "Lost", "On Hold",
 ];
 
-export default function OpportunityDialog({ opp, users = [], onClose, onSaved }) {
+export default function OpportunityDialog({ opp, users = [], canEdit = true, onClose, onSaved }) {
   const { user } = useAuth();
   const [accounts, setAccounts] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -44,9 +44,11 @@ export default function OpportunityDialog({ opp, users = [], onClose, onSaved })
     [users]
   );
   const isPrimaryOwner = opp?.primary_owner_id === user?.id;
+  const canSave = canEdit || isPrimaryOwner;
 
   const save = async (e) => {
     e.preventDefault();
+    if (!canSave) return;
     const cleanContribs = form.contributors
       .filter((c) => c.user_id)
       .map((c) => ({ user_id: c.user_id, credit_pct: Number(c.credit_pct || 0) }));
@@ -58,15 +60,22 @@ export default function OpportunityDialog({ opp, users = [], onClose, onSaved })
 
     setBusy(true);
     try {
-      await api.patch(`/opportunities/${opp.id}`, {
-        ...form,
-        value_inr: Number(form.value_inr || 0),
-        invoiced_inr: Number(form.invoiced_inr || 0),
-        collected_inr: Number(form.collected_inr || 0),
-        expected_close_date: form.expected_close_date || null,
-        contributors: isPrimaryOwner ? cleanContribs : (opp.contributors || cleanContribs),
-      });
-      toast.success("Opportunity updated");
+      if (!canEdit && isPrimaryOwner) {
+        await api.patch(`/opportunities/${opp.id}/credit-split`, {
+          contributors: cleanContribs,
+        });
+        toast.success("Credit split updated");
+      } else {
+        await api.patch(`/opportunities/${opp.id}`, {
+          ...form,
+          value_inr: Number(form.value_inr || 0),
+          invoiced_inr: Number(form.invoiced_inr || 0),
+          collected_inr: Number(form.collected_inr || 0),
+          expected_close_date: form.expected_close_date || null,
+          contributors: isPrimaryOwner ? cleanContribs : (opp.contributors || cleanContribs),
+        });
+        toast.success("Opportunity updated");
+      }
       onSaved();
     } catch (err) {
       toast.error(errMsg(err));
@@ -85,7 +94,9 @@ export default function OpportunityDialog({ opp, users = [], onClose, onSaved })
       >
         <div className="flex items-center justify-between pb-2 border-b border-slate-100">
           <div>
-            <h3 className="text-base font-bold text-[#262262]">Edit Pipeline Opportunity</h3>
+            <h3 className="text-base font-bold text-[#262262]">
+              {canEdit ? "Edit Pipeline Opportunity" : isPrimaryOwner ? "Manage Opportunity Credit Split" : "View Pipeline Opportunity & Credit Split"}
+            </h3>
             <p className="text-[11px] text-slate-500">{opp?.account_name}</p>
           </div>
           <button type="button" onClick={onClose} className="p-1 rounded-lg text-slate-400 hover:bg-slate-100">
@@ -94,6 +105,7 @@ export default function OpportunityDialog({ opp, users = [], onClose, onSaved })
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-x-3 gap-y-2 mt-3">
+          <fieldset disabled={!canEdit} className="contents">
           <div className="sm:col-span-2">
             <label className="block text-[10px] font-bold uppercase text-slate-500">Title *</label>
             <input required className="fe-input !py-1.5 !px-2.5 !text-xs mt-0.5" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} />
@@ -146,6 +158,7 @@ export default function OpportunityDialog({ opp, users = [], onClose, onSaved })
             <label className="block text-[10px] font-bold uppercase text-slate-500">Collected (INR)</label>
             <input type="number" min="0" step="1000" className="fe-input !py-1.5 !px-2.5 !text-xs mt-0.5" value={form.collected_inr} onChange={(e) => setForm({ ...form, collected_inr: e.target.value })} />
           </div>
+          </fieldset>
           <div className="sm:col-span-3">
             <CreditSplitEditor
               contributors={form.contributors}
@@ -154,15 +167,21 @@ export default function OpportunityDialog({ opp, users = [], onClose, onSaved })
               canEditSplit={isPrimaryOwner}
             />
           </div>
+          <fieldset disabled={!canEdit} className="contents">
           <div className="sm:col-span-3">
             <label className="block text-[10px] font-bold uppercase text-slate-500">Notes</label>
             <textarea rows={2} className="fe-input !py-1.5 !px-2.5 !text-xs mt-0.5" value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} />
           </div>
+          </fieldset>
         </div>
 
         <div className="mt-3 pt-2.5 border-t border-slate-100 flex justify-end gap-2">
-          <button type="button" onClick={onClose} className="fe-btn-secondary !py-1.5 !px-3 !text-xs">Cancel</button>
-          <button type="submit" disabled={busy} className="fe-btn-primary !py-1.5 !px-3.5 !text-xs">{busy ? "Saving…" : "Save Changes"}</button>
+          <button type="button" onClick={onClose} className="fe-btn-secondary !py-1.5 !px-3 !text-xs">{canSave ? "Cancel" : "Close"}</button>
+          {canSave && (
+            <button type="submit" disabled={busy} className="fe-btn-primary !py-1.5 !px-3.5 !text-xs">
+              {busy ? "Saving…" : !canEdit && isPrimaryOwner ? "Save Credit Split" : "Save Changes"}
+            </button>
+          )}
         </div>
       </form>
     </div>

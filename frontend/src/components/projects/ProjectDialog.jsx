@@ -11,7 +11,7 @@ const OPP_STAGES = [
   "Proposal Submitted", "Negotiation", "Won", "Lost", "On Hold",
 ];
 
-export default function ProjectDialog({ project, users = [], opportunities = [], onClose, onSaved }) {
+export default function ProjectDialog({ project, users = [], opportunities = [], readOnly = false, onClose, onSaved }) {
   const { user } = useAuth();
   const isEdit = Boolean(project?.id);
 
@@ -96,8 +96,12 @@ export default function ProjectDialog({ project, users = [], opportunities = [],
     });
   };
 
+  const canSaveReadOnlySplit = readOnly && Boolean(project?.opportunity_id) && isPrimaryOwner;
+  const canSubmit = !readOnly || canSaveReadOnlySplit;
+
   const submit = async (e) => {
     e.preventDefault();
+    if (!canSubmit) return;
     const cleanContribs = form.contributors
       .filter((c) => c.user_id)
       .map((c) => ({ user_id: c.user_id, credit_pct: Number(c.credit_pct || 0) }));
@@ -106,7 +110,7 @@ export default function ProjectDialog({ project, users = [], opportunities = [],
       toast.error(`Contributor credit splits must total 100% (currently ${totalPct.toFixed(1)}%)`);
       return;
     }
-    if (form.create_opportunity && !form.opportunity_id) {
+    if (!readOnly && form.create_opportunity && !form.opportunity_id) {
       if (form.opp_stage === "Won" && !(form.po_reference || "").trim()) {
         toast.error("PO / Agreement Ref. is required when Opportunity stage is Won");
         return;
@@ -143,7 +147,12 @@ export default function ProjectDialog({ project, users = [], opportunities = [],
     };
 
     try {
-      if (isEdit) {
+      if (canSaveReadOnlySplit) {
+        await api.patch(`/opportunities/${project.opportunity_id}/credit-split`, {
+          contributors: cleanContribs,
+        });
+        toast.success("Credit split updated");
+      } else if (isEdit) {
         await api.patch(`/projects/${project.id}`, payload);
         toast.success("Project updated");
       } else {
@@ -174,7 +183,9 @@ export default function ProjectDialog({ project, users = [], opportunities = [],
         <div className="flex items-center justify-between pb-2 border-b border-slate-100">
           <div>
             <h3 className="text-base font-bold text-[#262262]">
-              {isEdit
+              {readOnly
+                ? `View Project · ${project?.project_code || ""}`
+                : isEdit
                 ? `Edit Project · ${project.project_code || ""}`
                 : "New Project / Opportunity"}
             </h3>
@@ -192,6 +203,7 @@ export default function ProjectDialog({ project, users = [], opportunities = [],
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-x-3 gap-y-2 mt-3">
+          <fieldset disabled={readOnly} className="contents">
           {/* Title & Account */}
           <div className="sm:col-span-2">
             <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500">
@@ -453,6 +465,8 @@ export default function ProjectDialog({ project, users = [], opportunities = [],
             </div>
           )}
 
+          </fieldset>
+
           {/* Credit Split */}
           <div className="sm:col-span-3">
             <CreditSplitEditor
@@ -463,6 +477,7 @@ export default function ProjectDialog({ project, users = [], opportunities = [],
             />
           </div>
 
+          <fieldset disabled={readOnly} className="contents">
           {/* Notes */}
           <div className="sm:col-span-3">
             <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-500">
@@ -476,6 +491,7 @@ export default function ProjectDialog({ project, users = [], opportunities = [],
               onChange={(e) => setForm({ ...form, notes: e.target.value })}
             />
           </div>
+          </fieldset>
         </div>
 
         <div className="mt-3 pt-2.5 border-t border-slate-100 flex justify-end gap-2">
@@ -484,16 +500,18 @@ export default function ProjectDialog({ project, users = [], opportunities = [],
             onClick={onClose}
             className="fe-btn-secondary !py-1.5 !px-3 !text-xs"
           >
-            Cancel
+            {canSubmit ? "Cancel" : "Close"}
           </button>
-          <button
-            type="submit"
-            disabled={busy}
-            className="fe-btn-primary !py-1.5 !px-3.5 !text-xs"
-            data-testid="proj-submit"
-          >
-            {busy ? "Saving…" : isEdit ? "Save Changes" : "Create Project"}
-          </button>
+          {canSubmit && (
+            <button
+              type="submit"
+              disabled={busy}
+              className="fe-btn-primary !py-1.5 !px-3.5 !text-xs"
+              data-testid="proj-submit"
+            >
+              {busy ? "Saving…" : canSaveReadOnlySplit ? "Save Credit Split" : isEdit ? "Save Changes" : "Create Project"}
+            </button>
+          )}
         </div>
       </form>
     </div>

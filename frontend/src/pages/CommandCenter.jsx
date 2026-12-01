@@ -6,6 +6,7 @@ import Funnel3D from "@/components/command-center/Funnel3D";
 import ProjectDialog from "@/components/projects/ProjectDialog";
 import OpportunityDialog from "@/components/projects/OpportunityDialog";
 import { KpiCard, Panel } from "@/components/dash/ui";
+import MarketingActivityPanel from "@/components/dash/MarketingActivityPanel";
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -421,7 +422,7 @@ export default function CommandCenter({ embedded = false }) {
                             <th>Owner</th>
                             <th className="text-right">Value</th>
                             <th className="text-right">Close Date</th>
-                            {canEdit && <th className="text-right">Actions</th>}
+                            <th className="text-right">Actions</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -435,30 +436,41 @@ export default function CommandCenter({ embedded = false }) {
                               <td className="text-xs">{o.owner_name}</td>
                               <td className="text-right font-bold text-[#264494]">{fmtINR(o.value_inr)}</td>
                               <td className="text-right text-xs text-slate-500">{o.expected_close_date?.slice(0, 10) || "—"}</td>
-                              {canEdit && (
-                                <td className="text-right whitespace-nowrap space-x-2">
+                              <td className="text-right whitespace-nowrap space-x-2">
+                                {canEdit ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => setOppModal({ open: true, opp: o })}
+                                      className="text-[#264494] hover:underline font-semibold text-xs cursor-pointer"
+                                      data-testid={`cc-edit-opp-${o.id}`}
+                                    >
+                                      Edit
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => archiveOpportunity(o)}
+                                      className="text-amber-700 hover:underline font-semibold text-xs cursor-pointer"
+                                      data-testid={`cc-archive-opp-${o.id}`}
+                                    >
+                                      Archive
+                                    </button>
+                                  </>
+                                ) : (
                                   <button
                                     type="button"
                                     onClick={() => setOppModal({ open: true, opp: o })}
                                     className="text-[#264494] hover:underline font-semibold text-xs cursor-pointer"
-                                    data-testid={`cc-edit-opp-${o.id}`}
+                                    data-testid={`cc-view-opp-${o.id}`}
                                   >
-                                    Edit
+                                    {o.primary_owner_id === user?.id ? "Credit Split" : "View"}
                                   </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => archiveOpportunity(o)}
-                                    className="text-amber-700 hover:underline font-semibold text-xs cursor-pointer"
-                                    data-testid={`cc-archive-opp-${o.id}`}
-                                  >
-                                    Archive
-                                  </button>
-                                </td>
-                              )}
+                                )}
+                              </td>
                             </tr>
                           ))}
                           {!(pipe.potential_sales || []).length && (
-                            <tr><td colSpan={canEdit ? 6 : 5} className="py-8 text-center text-slate-400 text-xs">No open opportunities in pipeline.</td></tr>
+                            <tr><td colSpan={6} className="py-8 text-center text-slate-400 text-xs">No open opportunities in pipeline.</td></tr>
                           )}
                         </tbody>
                       </table>
@@ -555,73 +567,7 @@ export default function CommandCenter({ embedded = false }) {
             )}
 
             {/* ────────── 2B. COMPACT MARKETING ACTIVITY DASHBOARD (PRD 3.4) ────────── */}
-            {showSection("funnel") && (
-              <Panel
-                title={
-                  <span className="inline-flex items-center gap-2">
-                    <Megaphone size={16} className="text-[#264494]" />
-                    Marketing Activity Dashboard
-                  </span>
-                }
-                subtitle="Live campaign overview synced dynamically from the Marketing module"
-                right={
-                  <div className="flex flex-wrap gap-1.5 text-[11px]">
-                    <span className="fe-chip fe-chip-blue" data-testid="mkt-total-campaigns">
-                      Total: {mkt.total_campaigns || 0}
-                    </span>
-                    <span className="fe-chip fe-chip-cyan" data-testid="mkt-running-campaigns">
-                      Running: {mkt.running_campaigns || 0}
-                    </span>
-                    <span className="fe-chip fe-chip-green" data-testid="mkt-completed-campaigns">
-                      Completed: {mkt.completed_campaigns || 0}
-                    </span>
-                  </div>
-                }
-                testid="cc-marketing-section"
-              >
-                <div className="overflow-x-auto">
-                  <table className="fe-table">
-                    <thead>
-                      <tr>
-                        <th>Campaign Name</th>
-                        <th>Channel</th>
-                        <th>Status</th>
-                        <th>Owner</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(mkt.items || []).map((c) => (
-                        <tr key={c.id} data-testid={`cc-mkt-row-${c.id}`}>
-                          <td className="font-semibold text-slate-800">{c.name}</td>
-                          <td className="text-xs text-slate-600">{c.channel}</td>
-                          <td>
-                            <span
-                              className={`fe-chip ${
-                                c.status === "Completed"
-                                  ? "fe-chip-green"
-                                  : c.status === "Running"
-                                  ? "fe-chip-cyan"
-                                  : "fe-chip-blue"
-                              }`}
-                            >
-                              {c.status}
-                            </span>
-                          </td>
-                          <td className="text-xs text-slate-600">{c.owner_name || "—"}</td>
-                        </tr>
-                      ))}
-                      {!(mkt.items || []).length && (
-                        <tr>
-                          <td colSpan={4} className="py-6 text-center text-slate-400 text-xs">
-                            No marketing campaigns created yet.
-                          </td>
-                        </tr>
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </Panel>
-            )}
+            {showSection("funnel") && <MarketingActivityPanel marketing={mkt} />}
 
             {/* ────────── 3. PROJECTS IN HAND (Design, Execution, Commissioning) ────────── */}
             {showSection("projects") && (
@@ -670,7 +616,7 @@ export default function CommandCenter({ embedded = false }) {
                           <th className="text-right">Invoiced</th>
                           <th className="text-right">Collected</th>
                           <th>PM</th>
-                          {canEdit && <th className="text-right">Actions</th>}
+                          <th className="text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -693,38 +639,49 @@ export default function CommandCenter({ embedded = false }) {
                             <td className="text-right text-slate-600">{fmtINR(p.invoiced_inr)}</td>
                             <td className="text-right font-semibold text-emerald-700">{fmtINR(p.collected_inr)}</td>
                             <td className="text-xs text-slate-600">{p.project_manager_name}</td>
-                            {canEdit && (
-                              <td className="text-right whitespace-nowrap space-x-2">
+                            <td className="text-right whitespace-nowrap space-x-2">
+                              {canEdit ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setProjModal({ open: true, project: p })}
+                                    className="text-[#264494] hover:underline font-semibold text-xs cursor-pointer"
+                                    data-testid={`cc-edit-proj-${p.id}`}
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => archiveProject(p)}
+                                    className="text-amber-700 hover:underline font-semibold text-xs cursor-pointer"
+                                    data-testid={`cc-archive-proj-${p.id}`}
+                                  >
+                                    Archive
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => deleteProject(p)}
+                                    className="text-rose-600 hover:underline font-semibold text-xs cursor-pointer"
+                                    data-testid={`cc-delete-proj-${p.id}`}
+                                  >
+                                    Delete
+                                  </button>
+                                </>
+                              ) : (
                                 <button
                                   type="button"
                                   onClick={() => setProjModal({ open: true, project: p })}
                                   className="text-[#264494] hover:underline font-semibold text-xs cursor-pointer"
-                                  data-testid={`cc-edit-proj-${p.id}`}
+                                  data-testid={`cc-view-proj-${p.id}`}
                                 >
-                                  Edit
+                                  View
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() => archiveProject(p)}
-                                  className="text-amber-700 hover:underline font-semibold text-xs cursor-pointer"
-                                  data-testid={`cc-archive-proj-${p.id}`}
-                                >
-                                  Archive
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => deleteProject(p)}
-                                  className="text-rose-600 hover:underline font-semibold text-xs cursor-pointer"
-                                  data-testid={`cc-delete-proj-${p.id}`}
-                                >
-                                  Delete
-                                </button>
-                              </td>
-                            )}
+                              )}
+                            </td>
                           </tr>
                         ))}
                         {!(proj.items || []).length && (
-                          <tr><td colSpan={canEdit ? 8 : 7} className="py-6 text-center text-slate-400 text-xs">No engineering projects added yet.</td></tr>
+                          <tr><td colSpan={8} className="py-6 text-center text-slate-400 text-xs">No engineering projects added yet.</td></tr>
                         )}
                       </tbody>
                     </table>
@@ -833,6 +790,7 @@ export default function CommandCenter({ embedded = false }) {
           project={projModal.project}
           users={users}
           opportunities={opps}
+          readOnly={Boolean(projModal.project?.id) && !canEdit}
           onClose={() => setProjModal({ open: false, project: null })}
           onSaved={() => { setProjModal({ open: false, project: null }); load(); }}
         />
@@ -842,6 +800,7 @@ export default function CommandCenter({ embedded = false }) {
         <OpportunityDialog
           opp={oppModal.opp}
           users={users}
+          canEdit={canEdit}
           onClose={() => setOppModal({ open: false, opp: null })}
           onSaved={() => { setOppModal({ open: false, opp: null }); load(); }}
         />

@@ -1023,8 +1023,10 @@ async def create_account(payload: AccountIn, user: dict = Depends(require_permis
 
 @api.get("/campaigns")
 async def list_campaigns(user: dict = Depends(get_current_user)):
+    users_by_id = {u["id"]: u.get("name", "—") async for u in db.users.find({}, {"id": 1, "name": 1, "_id": 0})}
     out = []
     async for c in db.campaigns.find({}, {"_id": 0}).sort("created_at", -1):
+        c["owner_name"] = users_by_id.get(c.get("owner_id"), "—")
         out.append(c)
     return out
 

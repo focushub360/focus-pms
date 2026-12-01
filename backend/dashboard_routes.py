@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from activity_routes import detect_missed_calendar_activities
 from auth import get_current_user, has_permission, require_permission
 from core import db
 from kpi_routes import build_scorecard, department_metrics, ensure_view
 from metrics import DEPT_TARGET_KEY, OPEN_STAGES, STAGES, excluded_user_ids, fy_months, period_range, user_metrics
+
+_LAST_MISSED_SCAN_TS = 0.0
 
 router = APIRouter(prefix="/api")
 DEPT_VIEW = ("HOD_VIEW", "MANAGEMENT_BOARD_VIEW", "MIS_REPORT_VIEW")
@@ -224,11 +228,11 @@ async def global_search(q: str, user: dict = Depends(get_current_user)):
         return {"$and": [extra, {owner_field: user["id"]}]} if own else extra
     out = {"leads": [], "accounts": [], "opportunities": [], "users": []}
     if has_permission(user, "SALES_LEAD_MANAGE"):
-        out["leads"] = [x async for x in db.leads.find(scope({"$or": [{"name": rx}, {"company": rx}, {"lead_code": rx}]}), {"_id": 0, "id": 1, "name": 1, "company": 1, "status": 1}).limit(6)]
+        out["leads"] = [x async for x in db.leads.find(scope({"is_archived": {"$ne": True}, "$or": [{"name": rx}, {"company": rx}, {"lead_code": rx}]}), {"_id": 0, "id": 1, "name": 1, "company": 1, "status": 1}).limit(6)]
     if has_permission(user, "SALES_ACCOUNT_MANAGE"):
         out["accounts"] = [x async for x in db.accounts.find(scope({"$or": [{"name": rx}, {"city": rx}]}), {"_id": 0, "id": 1, "name": 1, "city": 1}).limit(6)]
     if has_permission(user, "SALES_OPPORTUNITY_MANAGE"):
-        f = {"$or": [{"title": rx}, {"account_name": rx}]}
+        f = {"is_archived": {"$ne": True}, "$or": [{"title": rx}, {"account_name": rx}]}
         if own:
             f = {"$and": [f, {"$or": [{"primary_owner_id": user["id"]}, {"contributor_ids": user["id"]}]}]}
         out["opportunities"] = [x async for x in db.opportunities.find(f, {"_id": 0, "id": 1, "title": 1, "account_name": 1, "stage": 1}).limit(6)]
@@ -239,6 +243,14 @@ async def global_search(q: str, user: dict = Depends(get_current_user)):
 
 @router.get("/notifications")
 async def notifications(user: dict = Depends(get_current_user)):
+    global _LAST_MISSED_SCAN_TS
+    now_epoch = time.time()
+    if now_epoch - _LAST_MISSED_SCAN_TS >= 20:
+        _LAST_MISSED_SCAN_TS = now_epoch
+        try:
+            await detect_missed_calendar_activities()
+        except Exception:
+            pass
     items = []
     now = datetime.now(timezone.utc).isoformat()
     if has_permission(user, "TARGETS_APPROVE"):
