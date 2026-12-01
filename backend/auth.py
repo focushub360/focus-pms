@@ -84,12 +84,37 @@ async def get_current_user(token: Optional[str] = Depends(oauth2_scheme)) -> dic
     if user.get("is_super_admin"):
         from permissions_catalog import PERMISSIONS
         user["permissions"] = sorted(PERMISSIONS.keys())
-        return user
-    perms: set[str] = set(user.get("extra_permissions") or [])
-    async for r in db.roles.find({"code": {"$in": user.get("role_codes") or []}}, {"permissions": 1}):
-        perms.update(r.get("permissions") or [])
-    user["permissions"] = sorted(perms)
+    else:
+        perms: set[str] = set(user.get("extra_permissions") or [])
+        async for r in db.roles.find({"code": {"$in": user.get("role_codes") or []}}, {"permissions": 1}):
+            perms.update(r.get("permissions") or [])
+        user["permissions"] = sorted(perms)
+    user["can_edit_archive"] = can_edit_archive_records(user)
+    user["can_approve_missed_calendar"] = can_approve_missed_calendar(user)
     return user
+
+
+def is_kiran_account(user: dict) -> bool:
+    """PRD Table 3.5: Kiran has edit/archive rights but no missed-submission approval rights."""
+    return (user.get("email") or "").strip().lower() == "kiran@focusengineering.in"
+
+
+def can_edit_archive_records(user: dict) -> bool:
+    """Superadmin, Kiran Kulkarni, and Manoj Mohan (Head of Sales & Marketing)."""
+    if user.get("is_super_admin"):
+        return True
+    perms = set(user.get("permissions") or [])
+    return bool(perms & {"RECORDS_EDIT_ARCHIVE", "HOD_VIEW", "SYSTEM_ADMIN"})
+
+
+def can_approve_missed_calendar(user: dict) -> bool:
+    """Manoj Mohan (Head of Sales & Marketing) and Superadmin (excluding Kiran per PRD Table 3.5)."""
+    if is_kiran_account(user):
+        return False
+    if user.get("is_super_admin"):
+        return True
+    perms = set(user.get("permissions") or [])
+    return bool(perms & {"CALENDAR_MISSED_APPROVE", "HOD_VIEW", "SYSTEM_ADMIN"})
 
 
 def has_permission(user: dict, permission: str) -> bool:
@@ -103,6 +128,28 @@ def require_permission(permission: str):
     async def _dep(user: dict = Depends(get_current_user)) -> dict:
         if not has_permission(user, permission):
             raise HTTPException(status_code=403, detail=f"Missing permission: {permission}")
+        return user
+    return _dep
+
+
+def require_edit_archive():
+    async def _dep(user: dict = Depends(get_current_user)) -> dict:
+        if not can_edit_archive_records(user):
+            raise HTTPException(
+                status_code=403,
+                detail="Only Superadmin, Kiran Kulkarni, or Manoj Mohan can edit or archive records.",
+            )
+        return user
+    return _dep
+
+
+def require_missed_calendar_approver():
+    async def _dep(user: dict = Depends(get_current_user)) -> dict:
+        if not can_approve_missed_calendar(user):
+            raise HTTPException(
+                status_code=403,
+                detail="Only Manoj Mohan or Superadmin can approve or reject missed submissions.",
+            )
         return user
     return _dep
 

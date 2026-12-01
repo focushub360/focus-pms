@@ -15,7 +15,7 @@ import CalendarPage from "@/pages/Calendar";
 import DailyActivity from "@/pages/DailyActivity";
 import Targets from "@/pages/Targets";
 import Reports from "@/pages/Reports";
-import { Leads, Accounts, Campaigns } from "@/pages/CrudPages";
+import { Leads, Campaigns } from "@/pages/CrudPages";
 import AuditLog from "@/pages/AuditLog";
 import Profile from "@/pages/Profile";
 import Projects from "@/pages/Projects";
@@ -37,10 +37,10 @@ function AppShellRoutes() {
       <Routes>
         <Route path="dashboard" element={<Dashboard />} />
         <Route path="command-center" element={<Navigate to="/app/dashboard" replace />} />
-        <Route path="opportunities" element={<Opportunities />} />
+        <Route path="opportunities" element={<Navigate to="/app/projects" replace />} />
         <Route path="projects" element={<Projects />} />
         <Route path="leads" element={<Leads />} />
-        <Route path="accounts" element={<Accounts />} />
+        <Route path="accounts" element={<Navigate to="/app/dashboard" replace />} />
         <Route path="campaigns" element={<Campaigns />} />
         <Route path="calendar" element={<CalendarPage />} />
         <Route path="daily-activity" element={<DailyActivity />} />

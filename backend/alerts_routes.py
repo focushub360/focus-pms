@@ -10,7 +10,7 @@ from html import escape
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 
-from activity_routes import IST, is_working_day, timeof_ist
+from activity_routes import IST, detect_missed_calendar_activities, is_working_day, timeof_ist
 from auth import get_current_user
 from core import db, now_iso
 from email_service import _wrap, send_email
@@ -103,7 +103,17 @@ async def run_hod_summary() -> int:
     return int(await notify(hod, "DAILY_SUMMARY", title, "/app/daily-activity?tab=team", f"hodsum:{d}", html))
 
 
-JOBS = {"activity-reminders": run_reminders, "missed-reports": run_missed, "hod-summary": run_hod_summary}
+async def run_missed_calendar() -> int:
+    missed = await detect_missed_calendar_activities()
+    return len(missed)
+
+
+JOBS = {
+    "activity-reminders": run_reminders,
+    "missed-reports": run_missed,
+    "missed-calendar": run_missed_calendar,
+    "hod-summary": run_hod_summary,
+}
 
 
 async def _run(job: str, run_id: str):

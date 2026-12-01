@@ -37,8 +37,8 @@ export function GlobalSearch() {
   const groups = res
     ? [
       ["Leads", res.leads, "/app/leads", (x) => `${x.name} · ${x.company}`],
-      ["Accounts", res.accounts, "/app/accounts", (x) => x.name],
-      ["Opportunities", res.opportunities, "/app/opportunities", (x) => `${x.title} · ${x.stage}`],
+      ["Accounts", res.accounts, "/app/leads", (x) => x.name],
+      ["Projects / Pipeline", res.opportunities, "/app/projects", (x) => `${x.title} · ${x.stage}`],
       ["People", res.users, "/app/users", (x) => `${x.name} · ${x.designation || ""}`],
     ]
     : [];
@@ -165,7 +165,7 @@ export function Notifications() {
   useEffect(() => {
     const load = () => api.get("/notifications").then((r) => setItems(r.data)).catch(() => { });
     load();
-    const t = setInterval(load, 60000);
+    const t = setInterval(load, 20000);
     return () => clearInterval(t);
   }, []);
 

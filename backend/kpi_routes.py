@@ -268,7 +268,7 @@ async def department_metrics(fy_code: str, start: str, end: str, user_filter: Op
              if u["id"] not in excl]
     if user_filter:
         users = [u for u in users if u["id"] == user_filter]
-    opps = [o async for o in db.opportunities.find({}, {"_id": 0})]
+    opps = [o async for o in db.opportunities.find({"is_archived": {"$ne": True}}, {"_id": 0})]
     rows = []
     for u in users:
         m = await user_metrics(db, u["id"], fy_code, start, end, opps, stage, category)

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Check, CheckSquare, Plus, Clock, Send, History, AlertCircle, CheckCircle2 } from "lucide-react";
+import { Check, CheckSquare, Plus, Clock, Send, History, AlertCircle, CheckCircle2, Lock, Unlock } from "lucide-react";
 import { toast } from "sonner";
 import { keyOf, timeOf } from "./utils";
 
@@ -23,12 +23,15 @@ export default function ActionChecklist({
   tasks = [],
   selectedDate,
   submissionData = { latest: null, history: [] },
+  missedTasks = [],
+  lateApprovals = [],
   submitting = false,
   submitError = "",
   onToggleComplete,
   onUpdateMetric,
   onAddTask,
   onSubmitProgress,
+  onRequestLateApproval,
 }) {
   const [editingId, setEditingId] = useState(null);
   const [metricValue, setMetricValue] = useState(0);
@@ -40,12 +43,25 @@ export default function ActionChecklist({
   const [isAdding, setIsAdding] = useState(false);
   const [formErr, setFormErr] = useState("");
   const [showHistory, setShowHistory] = useState(false);
+  const [lateDlg, setLateDlg] = useState(null); // { task, details, reason }
 
   useEffect(() => {
     setNewDueDate(selectedDate || "");
   }, [selectedDate]);
 
   const validTasks = useMemo(() => tasks.filter((t) => Boolean(getTaskTimeframe(t))), [tasks]);
+  const missedSet = useMemo(() => new Set((missedTasks || []).map((m) => m.task_id)), [missedTasks]);
+  const approvalByTask = useMemo(() => {
+    const map = {};
+    for (const a of lateApprovals || []) {
+      if (!map[a.task_id]) map[a.task_id] = a;
+    }
+    return map;
+  }, [lateApprovals]);
+  const hasLockedMissed = useMemo(
+    () => validTasks.some((t) => missedSet.has(t.id) && approvalByTask[t.id]?.status !== "APPROVED"),
+    [validTasks, missedSet, approvalByTask]
+  );
   const checkedCount = useMemo(
     () => validTasks.filter((t) => t.status === "Completed").length,
     [validTasks]
@@ -303,6 +319,39 @@ export default function ActionChecklist({
                         </span>
                       )}
                       {priorityBadge(t.priority || "Normal")}
+                      {missedSet.has(t.id) && (() => {
+                        const ap = approvalByTask[t.id];
+                        if (ap?.status === "APPROVED") {
+                          return (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              <Unlock size={10} /> Unlocked
+                            </span>
+                          );
+                        }
+                        if (ap?.status === "PENDING") {
+                          return (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                              <Clock size={10} /> Approval Pending
+                            </span>
+                          );
+                        }
+                        return (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLateDlg({
+                                task: t,
+                                details: `${t.title}${tf ? ` (Due ${tf})` : ""}`,
+                                reason: "",
+                              })
+                            }
+                            className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 cursor-pointer"
+                            data-testid={`request-late-${t.id}`}
+                          >
+                            <Lock size={10} /> {ap?.status === "REJECTED" ? "Rejected · Request Again" : "Missed · Request Approval"}
+                          </button>
+                        );
+                      })()}
                     </div>
 
                     <div className="mt-2">
@@ -434,6 +483,15 @@ export default function ActionChecklist({
           </div>
         )}
 
+        {hasLockedMissed && (
+          <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex items-start gap-2" data-testid="checklist-missed-lock-banner">
+            <Lock size={13} className="shrink-0 mt-0.5 text-amber-600" />
+            <span>
+              One or more tasks passed their deadline and are locked. Request late approval on each missed task to unlock submission.
+            </span>
+          </div>
+        )}
+
         <div className="flex items-center justify-between text-[11px] text-slate-500">
           <span>
             Ready: <b className="text-slate-800">{validTasks.length}</b> valid ·{" "}
@@ -448,11 +506,17 @@ export default function ActionChecklist({
 
         <button
           type="button"
-          disabled={validTasks.length === 0 || submitting}
+          disabled={validTasks.length === 0 || submitting || hasLockedMissed}
           onClick={handleSubmit}
           data-testid="checklist-submit-btn"
           className="fe-btn-primary w-full !py-2 !text-xs disabled:opacity-45 disabled:cursor-not-allowed"
-          title={validTasks.length === 0 ? "Add at least one task with a timeframe to submit" : "Submit daily task progress"}
+          title={
+            hasLockedMissed
+              ? "Missed task(s) are locked past deadline until late approval is granted"
+              : validTasks.length === 0
+              ? "Add at least one task with a timeframe to submit"
+              : "Submit daily task progress"
+          }
         >
           <Send size={13} />
           {submitting ? "Submitting Progress…" : "Submit Progress"}
@@ -462,6 +526,75 @@ export default function ActionChecklist({
           Rule: ticking a task never marks a KPI achieved. Task progress is tracked separately from KPI actuals.
         </p>
       </div>
+
+      {/* Late Approval Request Modal */}
+      {lateDlg && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[1px] flex items-center justify-center p-4"
+          data-testid="late-approval-modal"
+          onClick={() => setLateDlg(null)}
+        >
+          <div
+            className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-md p-5 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div>
+              <h4 className="font-bold text-sm text-[#262262]">Request Late Activity Approval</h4>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Task: <b className="text-slate-800">{lateDlg.task?.title}</b> ({getTaskTimeframe(lateDlg.task)})
+              </p>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                Activity Details
+              </label>
+              <input
+                type="text"
+                value={lateDlg.details}
+                onChange={(e) => setLateDlg((prev) => ({ ...prev, details: e.target.value }))}
+                placeholder="Completed activity details / notes..."
+                className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white text-slate-900 outline-none focus:border-[#007AFF]"
+                data-testid="late-details-input"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                Reason for Missing Deadline *
+              </label>
+              <textarea
+                rows={3}
+                value={lateDlg.reason}
+                onChange={(e) => setLateDlg((prev) => ({ ...prev, reason: e.target.value }))}
+                placeholder="Explain why this task missed its scheduled timeframe..."
+                className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 bg-white text-slate-900 outline-none focus:border-[#007AFF] resize-y"
+                data-testid="late-reason-input"
+                autoFocus
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setLateDlg(null)}
+                className="fe-btn-secondary text-xs px-3 py-1.5"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!lateDlg.reason?.trim()}
+                onClick={async () => {
+                  const ok = await onRequestLateApproval?.(lateDlg.task, lateDlg.details, lateDlg.reason.trim());
+                  if (ok !== false) setLateDlg(null);
+                }}
+                data-testid="late-submit-btn"
+                className="fe-btn-primary text-xs px-3 py-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                Submit Request
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -74,7 +74,7 @@ async def approved_target(db, uid: str, fy_code: str) -> dict:
 async def user_metrics(db, uid: str, fy_code: str, start: str, end: str,
                        opps: list | None = None, stage: str | None = None, category: str | None = None) -> dict:
     if opps is None:
-        opps = [o async for o in db.opportunities.find({}, {"_id": 0})]
+        opps = [o async for o in db.opportunities.find({"is_archived": {"$ne": True}}, {"_id": 0})]
     mine = [o for o in opps if share_of(o, uid) > 0]
     if stage:
         mine = [o for o in mine if o.get("stage") == stage]
@@ -112,7 +112,7 @@ async def user_metrics(db, uid: str, fy_code: str, start: str, end: str,
         if o.get("primary_owner_id") == uid and in_range(o.get("created_at"), start, end):
             created += 1
 
-    leads = [l async for l in db.leads.find({"owner_id": uid, "is_duplicate": {"$ne": True}}, {"_id": 0})]
+    leads = [l async for l in db.leads.find({"owner_id": uid, "is_duplicate": {"$ne": True}, "is_archived": {"$ne": True}}, {"_id": 0})]
     leads_p = [l for l in leads if in_range(l.get("created_at"), start, end)]
     qualified = [l for l in leads_p if l.get("status") in QUALIFIED_LEAD_STATUSES
                  or l.get("qualification_status") == "Qualified"]

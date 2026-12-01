@@ -23,7 +23,8 @@ ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
 
 from auth import (
-    create_access_token, get_current_user, hash_password, require_any_permission, require_permission,
+    can_approve_missed_calendar, can_edit_archive_records, create_access_token, get_current_user,
+    hash_password, require_any_permission, require_edit_archive, require_permission,
     set_db, verify_password,
 )
 from email_service import send_invite_email, send_password_otp_email, send_password_reset_email
@@ -295,10 +296,20 @@ async def login(payload: LoginIn):
     token = create_access_token(user["id"])
     await db.users.update_one({"id": user["id"]}, {"$set": {"last_login_at": now_iso()}})
     await audit(user, "LOGIN", "user", user["id"], {})
+    u_out = strip_sensitive(user)
+    if u_out.get("is_super_admin"):
+        u_out["permissions"] = sorted(PERMISSIONS.keys())
+    else:
+        perms: set[str] = set(u_out.get("extra_permissions") or [])
+        async for r in db.roles.find({"code": {"$in": u_out.get("role_codes") or []}}, {"permissions": 1}):
+            perms.update(r.get("permissions") or [])
+        u_out["permissions"] = sorted(perms)
+    u_out["can_edit_archive"] = can_edit_archive_records(u_out)
+    u_out["can_approve_missed_calendar"] = can_approve_missed_calendar(u_out)
     return {
         "access_token": token, "token_type": "bearer",
         "must_change_password": user.get("must_change_password", False),
-        "user": strip_sensitive(user),
+        "user": u_out,
     }
 
 
@@ -742,8 +753,13 @@ async def _visible_filter(user: dict) -> dict:
 
 
 @api.get("/opportunities")
-async def list_opportunities(user: dict = Depends(require_permission("SALES_OPPORTUNITY_MANAGE"))):
+async def list_opportunities(
+    include_archived: bool = False,
+    user: dict = Depends(require_permission("SALES_OPPORTUNITY_MANAGE")),
+):
     flt = await _visible_filter(user)
+    if not (include_archived and can_edit_archive_records(user)):
+        flt = {"$and": [flt, {"is_archived": {"$ne": True}}]} if flt else {"is_archived": {"$ne": True}}
     out = []
     async for o in db.opportunities.find(flt, {"_id": 0}).sort("created_at", -1):
         out.append(o)
@@ -753,6 +769,10 @@ async def list_opportunities(user: dict = Depends(require_permission("SALES_OPPO
 @api.post("/opportunities")
 async def create_opportunity(payload: OpportunityIn, user: dict = Depends(require_permission("SALES_OPPORTUNITY_MANAGE"))):
     _check_split(payload.contributors)
+    # Only Primary Owner can define custom supporting contributor splits (other creators default to 100% primary owner)
+    custom_split = [c for c in payload.contributors if c.user_id != payload.primary_owner_id or abs(float(c.credit_pct) - 100.0) > 0.01]
+    if custom_split and payload.primary_owner_id != user["id"]:
+        raise HTTPException(status_code=403, detail="Only the Primary Owner can allocate or modify contributor credit splits")
     body = payload.model_dump()
     _stage_effects(body, None)
     opp = {
@@ -760,6 +780,7 @@ async def create_opportunity(payload: OpportunityIn, user: dict = Depends(requir
         **body,
         "contributor_ids": [c.user_id for c in payload.contributors],
         "department": "Sales & Marketing",
+        "is_archived": False,
         "created_by": user["id"], "created_at": now_iso(), "updated_at": now_iso(),
     }
     await db.opportunities.insert_one(opp)
@@ -769,16 +790,14 @@ async def create_opportunity(payload: OpportunityIn, user: dict = Depends(requir
 
 
 @api.patch("/opportunities/{opp_id}")
-async def update_opportunity(opp_id: str, payload: OpportunityIn, user: dict = Depends(require_permission("SALES_OPPORTUNITY_MANAGE"))):
+async def update_opportunity(opp_id: str, payload: OpportunityIn, user: dict = Depends(require_edit_archive())):
     opp = await db.opportunities.find_one({"id": opp_id})
     if not opp:
         raise HTTPException(status_code=404, detail="Not found")
-    # Visibility check for non-admins
-    if not user.get("is_super_admin") and user.get("data_visibility") == "OWN":
-        if opp["primary_owner_id"] != user["id"] and user["id"] not in (opp.get("contributor_ids") or []):
-            raise HTTPException(status_code=403, detail="Not authorised for this opportunity")
     _check_split(payload.contributors)
     data = payload.model_dump()
+    if (opp.get("contributors") or []) != data["contributors"] and opp.get("primary_owner_id") != user["id"]:
+        raise HTTPException(status_code=403, detail="Only the Primary Owner can modify contributor credit splits")
     data["contributor_ids"] = [c.user_id for c in payload.contributors]
     _stage_effects(data, opp)
     data["updated_at"] = now_iso()
@@ -796,6 +815,29 @@ async def update_opportunity(opp_id: str, payload: OpportunityIn, user: dict = D
     return await db.opportunities.find_one({"id": opp_id}, {"_id": 0})
 
 
+class CreditSplitIn(BaseModel):
+    contributors: List[ContributorSplit] = Field(default_factory=list)
+
+
+@api.patch("/opportunities/{opp_id}/credit-split")
+async def update_credit_split(opp_id: str, payload: CreditSplitIn, user: dict = Depends(get_current_user)):
+    opp = await db.opportunities.find_one({"id": opp_id}, {"_id": 0})
+    if not opp:
+        raise HTTPException(status_code=404, detail="Opportunity not found")
+    if opp.get("primary_owner_id") != user["id"]:
+        raise HTTPException(status_code=403, detail="Only the Primary Owner can modify contributor credit splits")
+    _check_split(payload.contributors)
+    new_c = [c.model_dump() for c in payload.contributors]
+    c_ids = [c["user_id"] for c in new_c]
+    await db.opportunities.update_one(
+        {"id": opp_id},
+        {"$set": {"contributors": new_c, "contributor_ids": c_ids, "updated_at": now_iso()}},
+    )
+    await audit(user, "SALES_CREDIT_SPLIT_CHANGED", "opportunity", opp_id, {"title": opp.get("title")},
+                previous={"contributors": opp.get("contributors")}, new={"contributors": new_c})
+    return await db.opportunities.find_one({"id": opp_id}, {"_id": 0})
+
+
 class StageMoveIn(BaseModel):
     stage: str
     po_reference: str = ""
@@ -803,12 +845,10 @@ class StageMoveIn(BaseModel):
 
 
 @api.post("/opportunities/{opp_id}/stage")
-async def move_stage(opp_id: str, payload: StageMoveIn, user: dict = Depends(require_permission("SALES_OPPORTUNITY_MANAGE"))):
+async def move_stage(opp_id: str, payload: StageMoveIn, user: dict = Depends(require_edit_archive())):
     opp = await db.opportunities.find_one({"id": opp_id}, {"_id": 0})
     if not opp:
         raise HTTPException(status_code=404, detail="Not found")
-    if not user.get("is_super_admin") and user.get("data_visibility") == "OWN" and opp["primary_owner_id"] != user["id"] and user["id"] not in (opp.get("contributor_ids") or []):
-        raise HTTPException(status_code=403, detail="Not authorised for this opportunity")
     data = {"stage": payload.stage, "po_reference": payload.po_reference or opp.get("po_reference", ""),
             "won_lost_reason": payload.reason or opp.get("won_lost_reason", "")}
     _stage_effects(data, opp)
@@ -817,6 +857,32 @@ async def move_stage(opp_id: str, payload: StageMoveIn, user: dict = Depends(req
     act = {"Won": "OPPORTUNITY_WON", "Lost": "OPPORTUNITY_LOST"}.get(payload.stage, "OPPORTUNITY_STAGE_CHANGED")
     await audit(user, act, "opportunity", opp_id, {"title": opp["title"], "po_reference": data["po_reference"], "reason": data["won_lost_reason"]},
                 previous={"stage": opp.get("stage")}, new={"stage": payload.stage})
+    return await db.opportunities.find_one({"id": opp_id}, {"_id": 0})
+
+
+@api.post("/opportunities/{opp_id}/archive")
+async def archive_opportunity(opp_id: str, user: dict = Depends(require_edit_archive())):
+    opp = await db.opportunities.find_one({"id": opp_id}, {"_id": 0})
+    if not opp:
+        raise HTTPException(status_code=404, detail="Opportunity not found")
+    await db.opportunities.update_one(
+        {"id": opp_id},
+        {"$set": {"is_archived": True, "archived_at": now_iso(), "archived_by": user["id"], "updated_at": now_iso()}},
+    )
+    await audit(user, "OPPORTUNITY_ARCHIVED", "opportunity", opp_id, {"title": opp.get("title")})
+    return await db.opportunities.find_one({"id": opp_id}, {"_id": 0})
+
+
+@api.post("/opportunities/{opp_id}/restore")
+async def restore_opportunity(opp_id: str, user: dict = Depends(require_edit_archive())):
+    opp = await db.opportunities.find_one({"id": opp_id}, {"_id": 0})
+    if not opp:
+        raise HTTPException(status_code=404, detail="Opportunity not found")
+    await db.opportunities.update_one(
+        {"id": opp_id},
+        {"$set": {"is_archived": False, "updated_at": now_iso()}},
+    )
+    await audit(user, "OPPORTUNITY_RESTORED", "opportunity", opp_id, {"title": opp.get("title")})
     return await db.opportunities.find_one({"id": opp_id}, {"_id": 0})
 
 
@@ -860,10 +926,12 @@ async def convert_lead(lead_id: str, payload: ConvertLeadIn, user: dict = Depend
 
 
 # ───────────────────────── LEADS / ACCOUNTS / CAMPAIGNS ─────────────────────
-async def _generic_crud_list(coll, user: dict) -> list:
+async def _generic_crud_list(coll, user: dict, include_archived: bool = False) -> list:
     flt: dict = {}
     if not user.get("is_super_admin") and user.get("data_visibility") == "OWN":
         flt = {"owner_id": user["id"]}
+    if not (include_archived and can_edit_archive_records(user)):
+        flt = {"$and": [flt, {"is_archived": {"$ne": True}}]} if flt else {"is_archived": {"$ne": True}}
     out = []
     async for o in coll.find(flt, {"_id": 0}).sort("created_at", -1):
         out.append(o)
@@ -871,8 +939,11 @@ async def _generic_crud_list(coll, user: dict) -> list:
 
 
 @api.get("/leads")
-async def list_leads(user: dict = Depends(require_permission("SALES_LEAD_MANAGE"))):
-    return await _generic_crud_list(db.leads, user)
+async def list_leads(
+    include_archived: bool = False,
+    user: dict = Depends(require_permission("SALES_LEAD_MANAGE")),
+):
+    return await _generic_crud_list(db.leads, user, include_archived=include_archived)
 
 
 @api.post("/leads")
@@ -882,10 +953,10 @@ async def create_lead(payload: LeadIn, user: dict = Depends(require_permission("
     dup_q = [{"name": {"$regex": f"^{re.escape(payload.name.strip())}$", "$options": "i"}, "company": {"$regex": f"^{re.escape(payload.company.strip())}$", "$options": "i"}}]
     if payload.email:
         dup_q.append({"email": {"$regex": f"^{re.escape(payload.email.strip())}$", "$options": "i"}})
-    if await db.leads.find_one({"$or": dup_q}):
+    if await db.leads.find_one({"$or": dup_q, "is_archived": {"$ne": True}}):
         raise HTTPException(status_code=400, detail="Duplicate lead: same contact/company or email already exists")
     n = await db.leads.count_documents({}) + 1
-    lead = {"id": str(uuid.uuid4()), "lead_code": f"LD-{n:05d}", **payload.model_dump(), "created_at": now_iso(), "updated_at": now_iso(), "created_by": user["id"]}
+    lead = {"id": str(uuid.uuid4()), "lead_code": f"LD-{n:05d}", **payload.model_dump(), "is_archived": False, "created_at": now_iso(), "updated_at": now_iso(), "created_by": user["id"]}
     await db.leads.insert_one(lead)
     await audit(user, "LEAD_CREATED", "lead", lead["id"], {"temperature": payload.temperature})
     lead.pop("_id", None)
@@ -893,12 +964,10 @@ async def create_lead(payload: LeadIn, user: dict = Depends(require_permission("
 
 
 @api.patch("/leads/{lead_id}")
-async def update_lead(lead_id: str, payload: LeadUpdateIn, user: dict = Depends(require_permission("SALES_LEAD_MANAGE"))):
+async def update_lead(lead_id: str, payload: LeadUpdateIn, user: dict = Depends(require_edit_archive())):
     lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
-    if not user.get("is_super_admin") and user.get("data_visibility") == "OWN" and lead.get("owner_id") != user["id"]:
-        raise HTTPException(status_code=403, detail="Not authorised for this lead")
     updates = payload.model_dump(exclude_unset=True)
     if "temperature" in updates and updates["temperature"] not in LEAD_TEMPERATURES:
         raise HTTPException(status_code=400, detail=f"Invalid temperature. Allowed: {', '.join(LEAD_TEMPERATURES)}")
@@ -909,6 +978,32 @@ async def update_lead(lead_id: str, payload: LeadUpdateIn, user: dict = Depends(
     prev = {k: lead.get(k) for k in updates if k != "updated_at" and lead.get(k) != updates[k]}
     if prev:
         await audit(user, "LEAD_UPDATED", "lead", lead_id, {"fields": list(prev.keys())}, previous=prev, new={k: updates[k] for k in prev})
+    return await db.leads.find_one({"id": lead_id}, {"_id": 0})
+
+
+@api.post("/leads/{lead_id}/archive")
+async def archive_lead(lead_id: str, user: dict = Depends(require_edit_archive())):
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    await db.leads.update_one(
+        {"id": lead_id},
+        {"$set": {"is_archived": True, "archived_at": now_iso(), "archived_by": user["id"], "updated_at": now_iso()}},
+    )
+    await audit(user, "LEAD_ARCHIVED", "lead", lead_id, {"name": lead.get("name"), "company": lead.get("company")})
+    return await db.leads.find_one({"id": lead_id}, {"_id": 0})
+
+
+@api.post("/leads/{lead_id}/restore")
+async def restore_lead(lead_id: str, user: dict = Depends(require_edit_archive())):
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    await db.leads.update_one(
+        {"id": lead_id},
+        {"$set": {"is_archived": False, "updated_at": now_iso()}},
+    )
+    await audit(user, "LEAD_RESTORED", "lead", lead_id, {"name": lead.get("name"), "company": lead.get("company")})
     return await db.leads.find_one({"id": lead_id}, {"_id": 0})
 
 
@@ -927,7 +1022,7 @@ async def create_account(payload: AccountIn, user: dict = Depends(require_permis
 
 
 @api.get("/campaigns")
-async def list_campaigns(user: dict = Depends(require_any_permission("MARKETING_CAMPAIGN_MANAGE", "MARKETING_REPORT_VIEW"))):
+async def list_campaigns(user: dict = Depends(get_current_user)):
     out = []
     async for c in db.campaigns.find({}, {"_id": 0}).sort("created_at", -1):
         out.append(c)
@@ -935,12 +1030,51 @@ async def list_campaigns(user: dict = Depends(require_any_permission("MARKETING_
 
 
 @api.post("/campaigns")
-async def create_campaign(payload: CampaignIn, user: dict = Depends(require_permission("MARKETING_CAMPAIGN_MANAGE"))):
+async def create_campaign(payload: CampaignIn, user: dict = Depends(get_current_user)):
     c = {"id": str(uuid.uuid4()), **payload.model_dump(), "created_at": now_iso(), "updated_at": now_iso(), "created_by": user["id"]}
     await db.campaigns.insert_one(c)
-    await audit(user, "CAMPAIGN_CREATED", "campaign", c["id"], {})
+    await audit(user, "CAMPAIGN_CREATED", "campaign", c["id"], {"name": payload.name})
     c.pop("_id", None)
     return c
+
+
+class CampaignUpdateIn(BaseModel):
+    name: Optional[str] = None
+    channel: Optional[str] = None
+    status: Optional[str] = None
+    budget_inr: Optional[float] = None
+    spend_inr: Optional[float] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    owner_id: Optional[str] = None
+    notes: Optional[str] = None
+
+
+@api.patch("/campaigns/{campaign_id}")
+async def update_campaign(campaign_id: str, payload: CampaignUpdateIn, user: dict = Depends(get_current_user)):
+    old = await db.campaigns.find_one({"id": campaign_id}, {"_id": 0})
+    if not old:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        return old
+    updates["updated_at"] = now_iso()
+    await db.campaigns.update_one({"id": campaign_id}, {"$set": updates})
+    prev = {k: old.get(k) for k in updates if k != "updated_at" and old.get(k) != updates[k]}
+    if prev:
+        await audit(user, "CAMPAIGN_UPDATED", "campaign", campaign_id, {"name": updates.get("name") or old.get("name")},
+                    previous=prev, new={k: updates[k] for k in prev})
+    return await db.campaigns.find_one({"id": campaign_id}, {"_id": 0})
+
+
+@api.delete("/campaigns/{campaign_id}")
+async def delete_campaign(campaign_id: str, user: dict = Depends(get_current_user)):
+    old = await db.campaigns.find_one({"id": campaign_id}, {"_id": 0})
+    if not old:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    await db.campaigns.delete_one({"id": campaign_id})
+    await audit(user, "CAMPAIGN_DELETED", "campaign", campaign_id, {"name": old.get("name")}, previous=old)
+    return {"ok": True}
 
 
 # ───────────────────────────── DASHBOARDS ─────────────────────────────

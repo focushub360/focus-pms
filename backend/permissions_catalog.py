@@ -30,6 +30,9 @@ PERMISSIONS: dict[str, str] = {
     "MIS_REPORT_EXPORT": "Export reports to Excel/CSV.",
     # Audit
     "AUDIT_VIEW": "View audit log of important user actions.",
+    # Record Governance & Calendar Approvals
+    "RECORDS_EDIT_ARCHIVE": "Edit and archive Leads, Projects, Pipeline opportunities, and edit/delete Calendar records.",
+    "CALENDAR_MISSED_APPROVE": "Approve or reject late Calendar missed-activity submission requests.",
 }
 
 # Shared sales accountability — EVERY contributor gets these:
@@ -85,6 +88,8 @@ SEED_ROLES: list[dict] = [
             "MIS_REPORT_VIEW",
             "MIS_REPORT_EXPORT",
             "AUDIT_VIEW",
+            "RECORDS_EDIT_ARCHIVE",
+            "CALENDAR_MISSED_APPROVE",
         ],
         "is_system": True,
     },

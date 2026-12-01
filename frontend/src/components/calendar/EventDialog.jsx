@@ -15,7 +15,7 @@ import {
   Tag,
   Check,
 } from "lucide-react";
-import { api, errMsg } from "@/lib/api";
+import { api, canEditArchive, errMsg } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { toast } from "sonner";
 import { toLocalInput, fromLocalInput, timeOf, label, keyOf } from "./utils";
@@ -137,9 +137,8 @@ export default function EventDialog({ event, day, hour, meta, onClose, onSaved }
   const { user } = useAuth();
   const crm = useCrm();
 
-  const editable =
-    !event ||
-    (!event.system && !event.busy && (event.assigned_to === user.id || event.created_by === user.id));
+  // PRD 3.5: Creating own activities is open to all; Edit/Delete is restricted to Superadmin, Kiran Kulkarni & Manoj Mohan
+  const editable = !event || (!event.system && !event.busy && canEditArchive(user));
 
   const [f, setF] = useState(() =>
     event && !event.system && !event.busy

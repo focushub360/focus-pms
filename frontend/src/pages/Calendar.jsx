@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState, useMemo } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   ChevronLeft,
   ChevronRight,
@@ -8,13 +9,15 @@ import {
   Bell,
   Clock,
   Sparkles,
+  ShieldAlert,
 } from "lucide-react";
-import { api, errMsg } from "@/lib/api";
+import { api, canApproveMissedCalendar, errMsg } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { toast } from "sonner";
 import MonthGrid from "@/components/calendar/MonthGrid";
 import DayAgendaTimeline from "@/components/calendar/DayAgendaTimeline";
 import ActionChecklist from "@/components/calendar/ActionChecklist";
+import MissedApprovalsPanel from "@/components/calendar/MissedApprovalsPanel";
 import { WeekView, DayView, AgendaView, YearView } from "@/components/calendar/Views";
 import EventDialog from "@/components/calendar/EventDialog";
 import { rangeFor, step, title, todayKey, keyOf } from "@/components/calendar/utils";
@@ -23,14 +26,18 @@ const GOOGLE_VIEWS = ["month", "week", "day", "agenda"];
 
 export default function CalendarPage() {
   const { user } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlDate = searchParams.get("date");
+  const initialTab = searchParams.get("tab") === "approvals" ? "approvals" : "calendar";
 
   // Google Calendar View Mode
+  const [pageTab, setPageTab] = useState(initialTab);
   const [view, setView] = useState("month");
 
-  // Default anchor & selected date to current IST date
-  const [anchor, setAnchor] = useState(() => todayKey());
+  // Default anchor & selected date to URL param or current IST date
+  const [anchor, setAnchor] = useState(() => urlDate || todayKey());
 
-  const [selectedDate, setSelectedDate] = useState(() => todayKey());
+  const [selectedDate, setSelectedDate] = useState(() => urlDate || todayKey());
 
   // Search & Filters
   const [searchQuery, setSearchQuery] = useState("");
@@ -41,10 +48,21 @@ export default function CalendarPage() {
   const [backendEvents, setBackendEvents] = useState([]);
   const [customTasks, setCustomTasks] = useState([]);
   const [submissionData, setSubmissionData] = useState({ latest: null, history: [] });
+  const [missedStatus, setMissedStatus] = useState({ missed_tasks: [], approvals: [] });
+  const [lateRequests, setLateRequests] = useState([]);
   const [submittingTasks, setSubmittingTasks] = useState(false);
   const [submitTaskError, setSubmitTaskError] = useState("");
   const [meta, setMeta] = useState(null);
   const [dlg, setDlg] = useState(null);
+
+  useEffect(() => {
+    if (searchParams.get("tab") === "approvals") setPageTab("approvals");
+    if (searchParams.get("date")) {
+      const d = searchParams.get("date");
+      setAnchor(d);
+      setSelectedDate(d);
+    }
+  }, [searchParams]);
 
   // Load calendar metadata once
   useEffect(() => {
@@ -84,10 +102,25 @@ export default function CalendarPage() {
       .catch(() => setSubmissionData({ latest: null, history: [] }));
   }, [selectedDate]);
 
+  const loadMissed = useCallback(() => {
+    api
+      .get("/calendar/missed-status", { params: { date: selectedDate } })
+      .then((r) => setMissedStatus({
+        missed_tasks: r.data?.missed_tasks || [],
+        approvals: r.data?.approvals || [],
+      }))
+      .catch(() => setMissedStatus({ missed_tasks: [], approvals: [] }));
+    api
+      .get("/calendar/missed-approvals")
+      .then((r) => setLateRequests(r.data || []))
+      .catch(() => setLateRequests([]));
+  }, [selectedDate]);
+
   useEffect(() => {
     setSubmitTaskError("");
     loadSubmissions();
-  }, [loadSubmissions]);
+    loadMissed();
+  }, [loadSubmissions, loadMissed]);
 
   // Combine backend events + locally added tasks (memoized, no preloaded sample events)
   const allEvents = useMemo(() => {
@@ -227,11 +260,12 @@ export default function CalendarPage() {
       if (r.data?.id) {
         setCustomTasks((prev) => prev.filter((x) => x.id !== tempId));
         setBackendEvents((prev) => [r.data, ...prev]);
+        loadMissed();
       }
     } catch (e) {
       toast.error(errMsg(e));
     }
-  }, [selectedDate]);
+  }, [selectedDate, loadMissed]);
 
   const handleSubmitTaskProgress = useCallback(async (tasksPayload) => {
     setSubmittingTasks(true);
@@ -245,14 +279,40 @@ export default function CalendarPage() {
       toast.success(
         `Submitted ${r.data.latest.completed_tasks}/${r.data.latest.total_tasks} tasks (${r.data.latest.completion_pct}%)`
       );
+      loadMissed();
     } catch (e) {
       const msg = errMsg(e);
       setSubmitTaskError(msg);
       toast.error(msg);
+      loadMissed();
     } finally {
       setSubmittingTasks(false);
     }
-  }, [selectedDate]);
+  }, [selectedDate, loadMissed]);
+
+  const handleRequestLateApproval = useCallback(async (task, details, reason) => {
+    const cleanDetails = (details || task.title || "Calendar activity").trim();
+    const cleanReason = (reason || "").trim();
+    if (cleanReason.length < 3) {
+      toast.error("Please provide a reason of at least 3 characters.");
+      return false;
+    }
+    try {
+      await api.post("/calendar/missed-approvals", {
+        task_id: task.id,
+        activity_date: selectedDate,
+        activity_details: cleanDetails.length >= 2 ? cleanDetails : "Calendar activity",
+        timeframe: task.timeframe || `${task.due_date || selectedDate} ${task.due_time || ""}`.trim(),
+        reason: cleanReason,
+      });
+      toast.success("Late approval request submitted to Manoj Mohan / Superadmin");
+      loadMissed();
+      return true;
+    } catch (e) {
+      toast.error(errMsg(e));
+      return false;
+    }
+  }, [selectedDate, loadMissed]);
 
   // Fast date selection
   const handleSelectDate = useCallback((dateKey) => {
@@ -296,15 +356,59 @@ export default function CalendarPage() {
             Meetings, appointments, customer calls, follow-ups, and action checklists.
           </p>
         </div>
-        <button
-          onClick={() => setDlg({ day: selectedDate, hour: 10 })}
-          className="fe-btn-primary shrink-0 self-start sm:self-auto"
-          data-testid="cal-new"
-        >
-          <Plus size={16} />
-          <span>New activity</span>
-        </button>
+        <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
+          {(canApproveMissedCalendar(user) || lateRequests.length > 0) && (
+            <div className="inline-flex rounded-xl border border-slate-200 bg-white p-0.5 shadow-xs">
+              <button
+                type="button"
+                onClick={() => setPageTab("calendar")}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                  pageTab === "calendar"
+                    ? "bg-[#262262] text-white shadow-xs"
+                    : "text-slate-600 hover:bg-slate-50"
+                }`}
+                data-testid="cal-tab-calendar"
+              >
+                Calendar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPageTab("approvals");
+                  loadMissed();
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer inline-flex items-center gap-1.5 ${
+                  pageTab === "approvals"
+                    ? "bg-[#262262] text-white shadow-xs"
+                    : "text-slate-600 hover:bg-slate-50"
+                }`}
+                data-testid="cal-tab-approvals"
+              >
+                <ShieldAlert size={13} />
+                <span>Late Approvals</span>
+                {lateRequests.filter((r) => r.status === "PENDING").length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-500 text-white">
+                    {lateRequests.filter((r) => r.status === "PENDING").length}
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
+          <button
+            onClick={() => setDlg({ day: selectedDate, hour: 10 })}
+            className="fe-btn-primary shrink-0"
+            data-testid="cal-new"
+          >
+            <Plus size={16} />
+            <span>New activity</span>
+          </button>
+        </div>
       </div>
+
+      {pageTab === "approvals" ? (
+        <MissedApprovalsPanel requests={lateRequests} onReload={loadMissed} />
+      ) : (
+        <>
 
       {/* ────────────────── STANDARDIZED TOP CONTROLS & NAVIGATION BAR ────────────────── */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200/80 shadow-xs">
@@ -461,16 +565,21 @@ export default function CalendarPage() {
               tasks={checklistTasks}
               selectedDate={selectedDate}
               submissionData={submissionData}
+              missedTasks={missedStatus.missed_tasks}
+              lateApprovals={missedStatus.approvals}
               submitting={submittingTasks}
               submitError={submitTaskError}
               onToggleComplete={handleToggleComplete}
               onUpdateMetric={handleUpdateMetric}
               onAddTask={handleAddChecklistTask}
               onSubmitProgress={handleSubmitTaskProgress}
+              onRequestLateApproval={handleRequestLateApproval}
             />
           </div>
         </div>
       </div>
+        </>
+      )}
 
       {/* Activity Create / Edit Dialog */}
       {dlg && (
@@ -481,6 +590,7 @@ export default function CalendarPage() {
           onSaved={() => {
             setDlg(null);
             loadEvents();
+            loadMissed();
           }}
         />
       )}

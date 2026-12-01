@@ -105,3 +105,16 @@ export function hasAnyPerm(user, perms) {
   const userPerms = new Set(user.permissions || []);
   return perms.some((p) => userPerms.has(p));
 }
+
+export function canEditArchive(user) {
+  if (!user) return false;
+  if (typeof user.can_edit_archive === "boolean") return user.can_edit_archive;
+  return hasAnyPerm(user, ["RECORDS_EDIT_ARCHIVE", "HOD_VIEW", "SYSTEM_ADMIN"]);
+}
+
+export function canApproveMissedCalendar(user) {
+  if (!user) return false;
+  if (typeof user.can_approve_missed_calendar === "boolean") return user.can_approve_missed_calendar;
+  if ((user.email || "").trim().toLowerCase() === "kiran@focusengineering.in") return false;
+  return hasAnyPerm(user, ["CALENDAR_MISSED_APPROVE", "HOD_VIEW", "SYSTEM_ADMIN"]);
+}

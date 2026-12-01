@@ -8,7 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from auth import get_current_user, has_permission, require_any_permission
+from auth import can_edit_archive_records, get_current_user, has_permission, require_any_permission, require_edit_archive
 from core import audit, db, now_iso
 from kpi_routes import department_metrics
 from metrics import (
@@ -36,6 +36,11 @@ PROJECT_WRITE_PERMS = (
 )
 
 
+class ContributorSplitIn(BaseModel):
+    user_id: str
+    credit_pct: float = Field(ge=0, le=100)
+
+
 class ProjectIn(BaseModel):
     name: str = Field(min_length=2, max_length=200)
     client_name: str = Field(min_length=2, max_length=200)
@@ -50,6 +55,15 @@ class ProjectIn(BaseModel):
     start_date: Optional[str] = None
     expected_end_date: Optional[str] = None
     notes: str = ""
+    # Integrated Opportunity fields (PRD 3.1)
+    decision_maker: str = ""
+    opp_stage: Optional[str] = None
+    expected_close_date: Optional[str] = None
+    primary_owner_id: Optional[str] = None
+    po_reference: str = ""
+    won_lost_reason: str = ""
+    contributors: list[ContributorSplitIn] = Field(default_factory=list)
+    create_opportunity: bool = False
 
 
 class ProjectUpdateIn(BaseModel):
@@ -66,6 +80,13 @@ class ProjectUpdateIn(BaseModel):
     start_date: Optional[str] = None
     expected_end_date: Optional[str] = None
     notes: Optional[str] = None
+    decision_maker: Optional[str] = None
+    opp_stage: Optional[str] = None
+    expected_close_date: Optional[str] = None
+    primary_owner_id: Optional[str] = None
+    po_reference: Optional[str] = None
+    won_lost_reason: Optional[str] = None
+    contributors: Optional[list[ContributorSplitIn]] = None
 
 
 def _validate_project_stage(stage: str) -> None:
@@ -73,9 +94,18 @@ def _validate_project_stage(stage: str) -> None:
         raise HTTPException(status_code=400, detail=f"Invalid project stage. Allowed: {', '.join(PROJECT_STAGES)}")
 
 
+def _validate_splits(contributors: list[ContributorSplitIn]) -> None:
+    if not contributors:
+        return
+    total = sum(float(c.credit_pct) for c in contributors)
+    if total < 99.99 or total > 100.01:
+        raise HTTPException(status_code=400, detail=f"Contributor credit splits must total 100% (got {total:.2f}%)")
+
+
 @router.get("/projects")
 async def list_projects(
     stage: Optional[str] = None,
+    include_archived: bool = False,
     user: dict = Depends(get_current_user),
 ):
     if stage:
@@ -83,12 +113,14 @@ async def list_projects(
     flt: dict = {}
     if stage:
         flt["stage"] = stage
+    if not (include_archived and can_edit_archive_records(user)):
+        flt["is_archived"] = {"$ne": True}
     if (
         not user.get("is_super_admin")
         and not any(has_permission(user, p) for p in EXEC_PERMS)
         and user.get("data_visibility") == "OWN"
     ):
-        flt["$or"] = [{"project_manager_id": user["id"]}, {"created_by": user["id"]}]
+        flt["$or"] = [{"project_manager_id": user["id"]}, {"primary_owner_id": user["id"]}, {"created_by": user["id"]}]
     return [p async for p in db.projects.find(flt, {"_id": 0}).sort("created_at", -1)]
 
 
@@ -98,12 +130,69 @@ async def create_project(
     user: dict = Depends(require_any_permission(*PROJECT_WRITE_PERMS)),
 ):
     _validate_project_stage(payload.stage)
+    _validate_splits(payload.contributors)
+
+    primary_owner = payload.primary_owner_id or payload.project_manager_id or user["id"]
+    contributors = [c.model_dump() for c in payload.contributors]
+    if contributors:
+        custom_split = [c for c in contributors if c["user_id"] != primary_owner or abs(float(c["credit_pct"]) - 100.0) > 0.01]
+        if custom_split and primary_owner != user["id"]:
+            raise HTTPException(status_code=403, detail="Only the Primary Owner can allocate or modify contributor credit splits")
+    else:
+        contributors = [{"user_id": primary_owner, "credit_pct": 100.0}]
+
+    opp_id = payload.opportunity_id
+    opp_stage = payload.opp_stage or ("Won" if payload.po_reference.strip() else "Qualified")
+    if payload.create_opportunity and not opp_id:
+        if opp_stage not in STAGES:
+            raise HTTPException(status_code=400, detail=f"Invalid opportunity stage. Allowed: {', '.join(STAGES)}")
+        if opp_stage == "Won" and not payload.po_reference.strip():
+            raise HTTPException(status_code=400, detail="A PO / signed agreement reference is required to mark an opportunity Won")
+        if opp_stage in ("Lost", "On Hold") and not payload.won_lost_reason.strip():
+            raise HTTPException(status_code=400, detail=f"A reason is required to mark an opportunity {opp_stage}")
+        opp_doc = {
+            "id": str(uuid.uuid4()),
+            "title": payload.name,
+            "account_name": payload.client_name,
+            "account_id": payload.account_id,
+            "decision_maker": payload.decision_maker,
+            "stage": opp_stage,
+            "value_inr": payload.contract_value_inr,
+            "invoiced_inr": payload.invoiced_inr,
+            "collected_inr": payload.collected_inr,
+            "expected_close_date": payload.expected_close_date,
+            "primary_owner_id": primary_owner,
+            "po_reference": payload.po_reference,
+            "won_lost_reason": payload.won_lost_reason,
+            "contributors": contributors,
+            "contributor_ids": [c["user_id"] for c in contributors],
+            "notes": payload.notes,
+            "department": "Sales & Marketing",
+            "is_archived": False,
+            "created_by": user["id"],
+            "created_at": now_iso(),
+            "updated_at": now_iso(),
+        }
+        if opp_stage in ("Proposal Submitted", "Negotiation", "Won"):
+            opp_doc["proposal_submitted_at"] = now_iso()
+        if opp_stage == "Won":
+            opp_doc["confirmed_order_date"] = now_iso()[:10]
+        await db.opportunities.insert_one(opp_doc)
+        opp_id = opp_doc["id"]
+        await audit(user, "OPPORTUNITY_CREATED", "opportunity", opp_id, {"title": opp_doc["title"], "value_inr": opp_doc["value_inr"]})
+
     count = await db.projects.count_documents({}) + 1
+    doc_data = payload.model_dump(exclude={"create_opportunity"})
+    doc_data["opportunity_id"] = opp_id
+    doc_data["primary_owner_id"] = primary_owner
+    doc_data["opp_stage"] = opp_stage
+    doc_data["contributors"] = contributors
     doc = {
         "id": str(uuid.uuid4()),
         "project_code": f"PRJ-{count:04d}",
-        **payload.model_dump(),
-        "project_manager_id": payload.project_manager_id or user["id"],
+        **doc_data,
+        "project_manager_id": payload.project_manager_id or primary_owner,
+        "is_archived": False,
         "created_by": user["id"],
         "created_at": now_iso(),
         "updated_at": now_iso(),
@@ -115,7 +204,7 @@ async def create_project(
         "PROJECT_CREATED",
         "project",
         doc["id"],
-        {"name": doc["name"], "stage": doc["stage"], "contract_value_inr": doc["contract_value_inr"]},
+        {"name": doc["name"], "stage": doc["stage"], "contract_value_inr": doc["contract_value_inr"], "opportunity_id": opp_id},
     )
     return doc
 
@@ -124,30 +213,64 @@ async def create_project(
 async def update_project(
     project_id: str,
     payload: ProjectUpdateIn,
-    user: dict = Depends(require_any_permission(*PROJECT_WRITE_PERMS)),
+    user: dict = Depends(require_edit_archive()),
 ):
     old = await db.projects.find_one({"id": project_id}, {"_id": 0})
     if not old:
         raise HTTPException(status_code=404, detail="Project not found")
-    if (
-        not user.get("is_super_admin")
-        and not any(has_permission(user, p) for p in EXEC_PERMS)
-        and user.get("data_visibility") == "OWN"
-        and old.get("project_manager_id") != user["id"]
-        and old.get("created_by") != user["id"]
-    ):
-        raise HTTPException(status_code=403, detail="Not authorised to modify this project")
 
     updates = payload.model_dump(exclude_unset=True)
     if "stage" in updates and updates["stage"] is not None:
         _validate_project_stage(updates["stage"])
         if updates["stage"] == "Completed" and "progress_pct" not in updates:
             updates["progress_pct"] = 100
+
+    if "contributors" in updates and updates["contributors"] is not None:
+        _validate_splits(payload.contributors or [])
+        owner_id = old.get("primary_owner_id") or old.get("project_manager_id") or old.get("created_by")
+        if updates["contributors"] != (old.get("contributors") or []) and owner_id != user["id"]:
+            raise HTTPException(status_code=403, detail="Only the Primary Owner can modify contributor credit splits")
+        await audit(
+            user,
+            "SALES_CREDIT_SPLIT_CHANGED",
+            "project",
+            project_id,
+            {"name": updates.get("name") or old["name"]},
+            previous={"contributors": old.get("contributors")},
+            new={"contributors": updates["contributors"]},
+        )
+
     if not updates:
         return old
 
     updates["updated_at"] = now_iso()
     await db.projects.update_one({"id": project_id}, {"$set": updates})
+    if old.get("opportunity_id"):
+        opp_sync = {}
+        for pk, ok in (
+            ("name", "title"),
+            ("client_name", "account_name"),
+            ("account_id", "account_id"),
+            ("decision_maker", "decision_maker"),
+            ("opp_stage", "stage"),
+            ("contract_value_inr", "value_inr"),
+            ("invoiced_inr", "invoiced_inr"),
+            ("collected_inr", "collected_inr"),
+            ("expected_close_date", "expected_close_date"),
+            ("primary_owner_id", "primary_owner_id"),
+            ("po_reference", "po_reference"),
+            ("won_lost_reason", "won_lost_reason"),
+            ("contributors", "contributors"),
+            ("notes", "notes"),
+        ):
+            if pk in updates:
+                opp_sync[ok] = updates[pk]
+        if "contributors" in updates:
+            opp_sync["contributor_ids"] = [c["user_id"] for c in updates["contributors"]]
+        if opp_sync:
+            opp_sync["updated_at"] = now_iso()
+            await db.opportunities.update_one({"id": old["opportunity_id"]}, {"$set": opp_sync})
+
     prev = {k: old.get(k) for k in updates if k != "updated_at" and old.get(k) != updates[k]}
     if prev:
         act = "PROJECT_STAGE_CHANGED" if "stage" in prev else "PROJECT_UPDATED"
@@ -163,10 +286,42 @@ async def update_project(
     return await db.projects.find_one({"id": project_id}, {"_id": 0})
 
 
+@router.post("/projects/{project_id}/archive")
+async def archive_project(
+    project_id: str,
+    user: dict = Depends(require_edit_archive()),
+):
+    old = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    if not old:
+        raise HTTPException(status_code=404, detail="Project not found")
+    await db.projects.update_one(
+        {"id": project_id},
+        {"$set": {"is_archived": True, "archived_at": now_iso(), "archived_by": user["id"], "updated_at": now_iso()}},
+    )
+    await audit(user, "PROJECT_ARCHIVED", "project", project_id, {"name": old.get("name")})
+    return await db.projects.find_one({"id": project_id}, {"_id": 0})
+
+
+@router.post("/projects/{project_id}/restore")
+async def restore_project(
+    project_id: str,
+    user: dict = Depends(require_edit_archive()),
+):
+    old = await db.projects.find_one({"id": project_id}, {"_id": 0})
+    if not old:
+        raise HTTPException(status_code=404, detail="Project not found")
+    await db.projects.update_one(
+        {"id": project_id},
+        {"$set": {"is_archived": False, "updated_at": now_iso()}},
+    )
+    await audit(user, "PROJECT_RESTORED", "project", project_id, {"name": old.get("name")})
+    return await db.projects.find_one({"id": project_id}, {"_id": 0})
+
+
 @router.delete("/projects/{project_id}")
 async def delete_project(
     project_id: str,
-    user: dict = Depends(require_any_permission("MANAGEMENT_BOARD_VIEW", "HOD_VIEW", "SYSTEM_ADMIN")),
+    user: dict = Depends(require_edit_archive()),
 ):
     old = await db.projects.find_one({"id": project_id}, {"_id": 0})
     if not old:
@@ -208,7 +363,7 @@ async def executive_command_center(
     dept = await department_metrics(fy_code, s, e, employee_id)
     excl = await excluded_user_ids(db)
 
-    all_opps = [o async for o in db.opportunities.find({}, {"_id": 0})]
+    all_opps = [o async for o in db.opportunities.find({"is_archived": {"$ne": True}}, {"_id": 0})]
     all_opps = [o for o in all_opps if o.get("primary_owner_id") not in excl]
     if employee_id:
         all_opps = [
@@ -217,7 +372,7 @@ async def executive_command_center(
         ]
 
     # Period-matched leads
-    lead_flt: dict = {"is_duplicate": {"$ne": True}}
+    lead_flt: dict = {"is_duplicate": {"$ne": True}, "is_archived": {"$ne": True}}
     if employee_id:
         lead_flt["owner_id"] = employee_id
     all_leads = [l async for l in db.leads.find(lead_flt, {"_id": 0}) if l.get("owner_id") not in excl]
@@ -276,7 +431,7 @@ async def executive_command_center(
     won_value_total = round(sum(float(o.get("value_inr") or 0) for o in won_period), 2)
 
     # Projects in Hand (Design, Execution, Commissioning, Completed, On Hold)
-    proj_flt: dict = {}
+    proj_flt: dict = {"is_archived": {"$ne": True}}
     if employee_id:
         proj_flt["project_manager_id"] = employee_id
     projects = [p async for p in db.projects.find(proj_flt, {"_id": 0}).sort("created_at", -1)]
@@ -424,10 +579,18 @@ async def executive_command_center(
                 "id": o["id"],
                 "title": o["title"],
                 "account_name": o.get("account_name"),
+                "decision_maker": o.get("decision_maker", ""),
                 "stage": o.get("stage"),
                 "value_inr": float(o.get("value_inr") or 0),
+                "invoiced_inr": float(o.get("invoiced_inr") or 0),
+                "collected_inr": float(o.get("collected_inr") or 0),
                 "probability": float(o.get("probability") or 0),
                 "expected_close_date": o.get("expected_close_date"),
+                "primary_owner_id": o.get("primary_owner_id"),
+                "po_reference": o.get("po_reference", ""),
+                "won_lost_reason": o.get("won_lost_reason", ""),
+                "contributors": o.get("contributors") or [],
+                "notes": o.get("notes", ""),
                 "owner_name": users_by_id.get(o.get("primary_owner_id"), "—"),
             }
             for o in all_opps
@@ -444,10 +607,14 @@ async def executive_command_center(
                 "lead_code": l.get("lead_code"),
                 "name": l.get("name"),
                 "company": l.get("company"),
+                "email": l.get("email"),
+                "phone": l.get("phone"),
                 "status": l.get("status"),
                 "temperature": l.get("temperature") if l.get("temperature") in temp_map else "Warm",
                 "estimated_value_inr": float(l.get("estimated_value_inr") or 0),
                 "source": l.get("source"),
+                "owner_id": l.get("owner_id"),
+                "notes": l.get("notes", ""),
                 "owner_name": users_by_id.get(l.get("owner_id"), "—"),
             }
             for l in all_leads
@@ -455,6 +622,32 @@ async def executive_command_center(
         ],
         key=lambda x: ({"Hot": 0, "Warm": 1, "Cold": 2}.get(x["temperature"], 1), -x["estimated_value_inr"]),
     )[:15]
+
+    # Live Marketing Activity Dashboard summary from existing db.campaigns
+    camp_flt: dict = {"is_archived": {"$ne": True}}
+    if employee_id:
+        camp_flt["owner_id"] = employee_id
+    all_campaigns = [c async for c in db.campaigns.find(camp_flt, {"_id": 0}).sort("created_at", -1)]
+    marketing_activity = {
+        "total_campaigns": len(all_campaigns),
+        "running_campaigns": sum(1 for c in all_campaigns if c.get("status") == "Running"),
+        "completed_campaigns": sum(1 for c in all_campaigns if c.get("status") == "Completed"),
+        "items": [
+            {
+                "id": c["id"],
+                "name": c.get("name"),
+                "channel": c.get("channel"),
+                "status": c.get("status"),
+                "owner_id": c.get("owner_id"),
+                "owner_name": users_by_id.get(c.get("owner_id"), "—"),
+                "budget_inr": float(c.get("budget_inr") or 0),
+                "spend_inr": float(c.get("spend_inr") or 0),
+                "start_date": c.get("start_date"),
+                "end_date": c.get("end_date"),
+            }
+            for c in all_campaigns[:15]
+        ],
+    }
 
     leads_total_count = len(period_leads)
     meetings_total_count = len(meetings_period)
@@ -528,6 +721,7 @@ async def executive_command_center(
             ],
             "prospects": prospects,
         },
+        "marketing_activity": marketing_activity,
         "analytics": {
             "monthly_revenue": monthly_revenue,
             "quarterly_revenue": quarterly_revenue,

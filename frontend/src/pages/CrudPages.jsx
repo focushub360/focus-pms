@@ -6,13 +6,25 @@ import { toast } from "sonner";
 const TEMP_CHIP = { Hot: "fe-chip-red", Warm: "fe-chip-orange", Cold: "fe-chip-cyan" };
 
 export const Leads = makeCrudPage({
-  title: "Leads", subtitle: "Prospective customers in your pipeline (Hot / Warm / Cold).", endpoint: "/leads", perm: "SALES_LEAD_MANAGE",
+  title: "Leads",
+  subtitle: "Prospective customers in your pipeline (Hot / Warm / Cold).",
+  endpoint: "/leads",
+  perm: "SALES_LEAD_MANAGE",
   testid: "leads-page",
-  headers: ["Lead ID", "Name", "Company", "Temp", "Status", "Est. Value", "Source", "Owner", ""],
+  supportsArchive: true,
+  headers: ["Lead ID", "Name", "Company / Account", "Temp", "Status", "Est. Value", "Source", "Owner", "Actions"],
   defaultForm: { name: "", company: "", email: "", phone: "", source: "Outbound", campaign_id: "", status: "New", temperature: "Warm", estimated_value_inr: 0, owner_id: "", notes: "" },
+  extraOptionsLoader: async () => {
+    try {
+      const r = await api.get("/accounts");
+      return { accounts: (r.data || []).map((a) => a.name).filter(Boolean) };
+    } catch {
+      return { accounts: [] };
+    }
+  },
   fields: [
     { key: "name", label: "Lead Name", required: true },
-    { key: "company", label: "Company", required: true },
+    { key: "company", label: "Company / Account", type: "datalist", optionsKey: "accounts", required: true },
     { key: "email", label: "Email", type: "email" },
     { key: "phone", label: "Phone" },
     { key: "temperature", label: "Temperature", type: "select", options: ["Hot", "Warm", "Cold"] },
@@ -22,7 +34,7 @@ export const Leads = makeCrudPage({
     { key: "owner_id", label: "Owner", type: "users" },
     { key: "notes", label: "Notes", full: true },
   ],
-  rowRender: (r, users, reload) => {
+  rowRender: (r, users, reload, { canEdit, openEdit, toggleArchive }) => {
     const temp = r.temperature || "Warm";
     const changeTemp = async (nextTemp) => {
       try {
@@ -32,15 +44,22 @@ export const Leads = makeCrudPage({
       } catch (e) { toast.error(errMsg(e)); }
     };
     return (
-      <tr key={r.id} data-testid={`lead-${r.id}`}>
-        <td className="text-xs text-slate-500">{r.lead_code || "—"}</td>
-        <td className="font-semibold">{r.name}<div className="text-[11px] text-slate-400 font-normal">{r.email || "—"}</div></td>
+      <tr key={r.id} data-testid={`lead-${r.id}`} className={r.is_archived ? "opacity-60" : ""}>
+        <td className="text-xs text-slate-500">
+          {r.lead_code || "—"}
+          {r.is_archived && <span className="ml-1 fe-chip fe-chip-orange">Archived</span>}
+        </td>
+        <td className="font-semibold">
+          {r.name}
+          <div className="text-[11px] text-slate-400 font-normal">{r.email || "—"}</div>
+        </td>
         <td>{r.company}</td>
         <td>
           <select
             value={temp}
+            disabled={!canEdit}
             onChange={(e) => changeTemp(e.target.value)}
-            className={`fe-chip cursor-pointer focus:outline-none ${TEMP_CHIP[temp] || "fe-chip-orange"}`}
+            className={`fe-chip ${canEdit ? "cursor-pointer" : "cursor-default opacity-85"} focus:outline-none ${TEMP_CHIP[temp] || "fe-chip-orange"}`}
             data-testid={`lead-temp-${r.id}`}
           >
             {["Hot", "Warm", "Cold"].map((t) => <option key={t} value={t}>{t}</option>)}
@@ -50,14 +69,39 @@ export const Leads = makeCrudPage({
         <td className="font-semibold">{fmtINR(r.estimated_value_inr || 0)}</td>
         <td>{r.source}</td>
         <td>{users.find((u) => u.id === r.owner_id)?.name || "—"}</td>
-        <td><ConvertLead lead={r} onDone={reload} /></td>
+        <td className="whitespace-nowrap space-x-2">
+          {!r.is_archived && <ConvertLead lead={r} onDone={reload} />}
+          {canEdit && (
+            <>
+              <button
+                type="button"
+                onClick={() => openEdit(r)}
+                className="text-xs font-semibold text-[#264494] hover:underline cursor-pointer"
+                data-testid={`edit-lead-${r.id}`}
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleArchive(r)}
+                className="text-xs font-semibold text-amber-700 hover:underline cursor-pointer"
+                data-testid={`archive-lead-${r.id}`}
+              >
+                {r.is_archived ? "Restore" : "Archive"}
+              </button>
+            </>
+          )}
+        </td>
       </tr>
     );
   },
 });
 
 export const Accounts = makeCrudPage({
-  title: "Accounts", subtitle: "Customer accounts and decision-makers.", endpoint: "/accounts", perm: "SALES_ACCOUNT_MANAGE",
+  title: "Accounts",
+  subtitle: "Customer accounts and decision-makers.",
+  endpoint: "/accounts",
+  perm: "SALES_ACCOUNT_MANAGE",
   testid: "accounts-page",
   headers: ["Account", "Industry", "City", "Primary Contact", "Owner"],
   defaultForm: { name: "", industry: "", city: "", primary_contact: "", primary_contact_email: "", primary_contact_phone: "", owner_id: "" },
@@ -80,9 +124,13 @@ export const Accounts = makeCrudPage({
 });
 
 export const Campaigns = makeCrudPage({
-  title: "Marketing Campaigns", subtitle: "Plan, run and track campaigns with budget and spend.", endpoint: "/campaigns", perm: "MARKETING_CAMPAIGN_MANAGE",
+  title: "Marketing Campaigns",
+  subtitle: "Plan, run and track campaigns with budget and spend.",
+  endpoint: "/campaigns",
+  perm: "MARKETING_CAMPAIGN_MANAGE",
+  allowAllAccess: true,
   testid: "campaigns-page",
-  headers: ["Campaign", "Channel", "Status", "Budget", "Spend", "Owner", "Dates"],
+  headers: ["Campaign", "Channel", "Status", "Budget", "Spend", "Owner", "Dates", "Actions"],
   defaultForm: { name: "", channel: "Email", status: "Planned", budget_inr: 0, spend_inr: 0, start_date: "", end_date: "", owner_id: "", notes: "" },
   fields: [
     { key: "name", label: "Campaign Name", required: true },
@@ -95,14 +143,32 @@ export const Campaigns = makeCrudPage({
     { key: "owner_id", label: "Owner", type: "users" },
     { key: "notes", label: "Notes", full: true },
   ],
-  rowRender: (r, users) => (
+  rowRender: (r, users, _reload, { openEdit, removeRow }) => (
     <tr key={r.id} data-testid={`campaign-${r.id}`}>
       <td className="font-semibold">{r.name}</td><td>{r.channel}</td>
       <td><span className="fe-chip fe-chip-cyan">{r.status}</span></td>
-      <td>₹{Number(r.budget_inr).toLocaleString("en-IN")}</td>
-      <td>₹{Number(r.spend_inr).toLocaleString("en-IN")}</td>
+      <td>₹{Number(r.budget_inr || 0).toLocaleString("en-IN")}</td>
+      <td>₹{Number(r.spend_inr || 0).toLocaleString("en-IN")}</td>
       <td>{users.find((u) => u.id === r.owner_id)?.name || "—"}</td>
-      <td className="text-xs">{r.start_date?.slice(0,10) || "—"} → {r.end_date?.slice(0,10) || "—"}</td>
+      <td className="text-xs">{r.start_date?.slice(0, 10) || "—"} → {r.end_date?.slice(0, 10) || "—"}</td>
+      <td className="whitespace-nowrap space-x-2">
+        <button
+          type="button"
+          onClick={() => openEdit(r)}
+          className="text-xs font-semibold text-[#264494] hover:underline cursor-pointer"
+          data-testid={`edit-campaign-${r.id}`}
+        >
+          Edit
+        </button>
+        <button
+          type="button"
+          onClick={() => removeRow(r)}
+          className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer"
+          data-testid={`delete-campaign-${r.id}`}
+        >
+          Delete
+        </button>
+      </td>
     </tr>
   ),
 });
