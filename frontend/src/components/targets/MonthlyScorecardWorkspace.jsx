@@ -233,6 +233,12 @@ function WeeklyProgressModal({ sheet, kpi, canEdit, onClose }) {
 export default function MonthlyScorecardWorkspace({ employees = [] }) {
   const { user } = useAuth();
   const isHodOrAdmin = hasAnyPerm(user, ["HOD_VIEW", "TARGETS_CONFIGURE", "SYSTEM_ADMIN"]);
+  const canToggleKpis = Boolean(
+    user.is_super_admin ||
+      (user.role_codes || []).includes("SYSTEM_ADMINISTRATOR") ||
+      (user.role_codes || []).includes("HEAD_OF_DEPARTMENT") ||
+      hasAnyPerm(user, ["HOD_VIEW", "SYSTEM_ADMIN"])
+  );
   const canViewOthers = hasAnyPerm(user, ["HOD_VIEW", "TARGETS_CONFIGURE", "MANAGEMENT_BOARD_VIEW", "TEAM_PERFORMANCE_VIEW", "SYSTEM_ADMIN"]);
 
   const [uid, setUid] = useState(user.id);
@@ -412,13 +418,9 @@ export default function MonthlyScorecardWorkspace({ employees = [] }) {
   };
 
   const handleToggleActive = async (k) => {
-    if (isLocked) return;
+    if (isLocked || !canToggleKpis) return;
     const desired = !k.is_active;
-    if (isHodOrAdmin || k.is_optional || k.is_project_kpi) {
-      await saveConfig([{ kpi_code: k.kpi_code, is_active: desired }]);
-      return;
-    }
-    setToggleAsk({ kpi: k, desiredActive: desired });
+    await saveConfig([{ kpi_code: k.kpi_code, is_active: desired }]);
   };
 
   const sendToggleRequest = async (reason) => {
@@ -528,18 +530,27 @@ export default function MonthlyScorecardWorkspace({ employees = [] }) {
   const pendingToggleReqs = toggleReqs.filter((r) => r.status === "PENDING");
   const invalidFieldSet = useMemo(() => new Set(validationErrors.map((e) => `${e.kpi_code}:${e.field}`)), [validationErrors]);
 
-  // Scorecard shows all regular KPIs + any optional KPIs that are currently active (or have historical values)
+  const isOperationsSheet = sheet?.template_code === "OPERATIONS";
+
+  // Scorecard shows active KPIs for individual employees; Superadmin/Operations also keeps active/historical optional KPIs
   const scorecardRows = useMemo(() => {
     if (!sheet) return [];
-    return (sheet.kpis || []).filter(
-      (k) => !k.is_optional || k.is_active || k.actual !== null || Number(k.weight || 0) > 0
-    );
-  }, [sheet]);
+    if (isOperationsSheet) {
+      return (sheet.kpis || []).filter(
+        (k) => (!k.is_optional && k.is_active) || (k.is_optional && (k.is_active || k.actual !== null || Number(k.weight || 0) > 0))
+      );
+    }
+    return (sheet.kpis || []).filter((k) => !k.is_optional && k.is_active);
+  }, [sheet, isOperationsSheet]);
 
+  // Optional KPIs belong to Superadmin/Operations; for individual employees, only deactivated KPIs move here
   const optionalLibraryRows = useMemo(() => {
     if (!sheet) return [];
-    return (sheet.kpis || []).filter((k) => k.is_optional);
-  }, [sheet]);
+    if (isOperationsSheet) {
+      return (sheet.kpis || []).filter((k) => k.is_optional || !k.is_active);
+    }
+    return (sheet.kpis || []).filter((k) => !k.is_optional && !k.is_active);
+  }, [sheet, isOperationsSheet]);
 
   const weeksNotedCount = useMemo(
     () => ["w1", "w2", "w3", "w4", "w5"].filter((w) => (weeklyNotes[w] || "").trim().length > 0).length,
@@ -847,7 +858,7 @@ export default function MonthlyScorecardWorkspace({ employees = [] }) {
                     <th className="py-3 px-3">Weight</th>
                     <th className="py-3 px-3">Score</th>
                     <th className="py-3 px-3">Status</th>
-                    <th className="py-3 px-4 text-right">Active / Deactive</th>
+                    {canToggleKpis && <th className="py-3 px-4 text-right">Active / Deactive</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-xs">
@@ -973,21 +984,23 @@ export default function MonthlyScorecardWorkspace({ employees = [] }) {
                           </span>
                         </td>
 
-                        <td className="py-3 px-4 text-right">
-                          <button
-                            type="button"
-                            disabled={isLocked || busy}
-                            onClick={() => handleToggleActive(k)}
-                            data-testid={`mkpi-toggle-${k.kpi_code}`}
-                            className={`px-3 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                              k.is_active
-                                ? "bg-white hover:bg-slate-50 border-slate-200 text-slate-800"
-                                : "bg-blue-50 hover:bg-blue-100 border-blue-200 text-[#264494]"
-                            }`}
-                          >
-                            {k.is_active ? "Deactivate" : "Activate"}
-                          </button>
-                        </td>
+                        {canToggleKpis && (
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              disabled={isLocked || busy}
+                              onClick={() => handleToggleActive(k)}
+                              data-testid={`mkpi-toggle-${k.kpi_code}`}
+                              className={`px-3 py-1 rounded-lg border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                k.is_active
+                                  ? "bg-white hover:bg-slate-50 border-slate-200 text-slate-800"
+                                  : "bg-blue-50 hover:bg-blue-100 border-blue-200 text-[#264494]"
+                              }`}
+                            >
+                              {k.is_active ? "Deactivate" : "Activate"}
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}
@@ -996,18 +1009,20 @@ export default function MonthlyScorecardWorkspace({ employees = [] }) {
             </div>
           </div>
 
-          {/* ────────── OPTIONAL KPI LIBRARY (Screenshot 2) ────────── */}
+          {/* ────────── OPTIONAL KPIs (Superadmin optional pool + deactivated employee KPIs) ────────── */}
           {optionalLibraryRows.length > 0 && (
             <div className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-2xs space-y-4" data-testid="optional-kpi-library">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">Optional KPI library</h3>
+                  <h3 className="text-sm font-bold text-slate-900">Optional KPIs</h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Optional KPIs can be activated or deactivated using the control in the scorecard. Once activated, enter a target, actual and weight; only active KPIs are included in scoring.
+                    {isOperationsSheet
+                      ? "Optional KPIs can be activated or deactivated by Superadmin / HOD. Once activated, enter a target, actual and weight; only active KPIs are included in scoring."
+                      : "Deactivated KPIs appear here as Optional KPIs and are excluded from monthly scoring until reactivated by Superadmin or HOD."}
                   </p>
                 </div>
                 <span className="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[10px] font-semibold">
-                  Inactive by default
+                  {isOperationsSheet ? "Optional pool" : "Deactivated by Superadmin / HOD"}
                 </span>
               </div>
 
@@ -1031,9 +1046,9 @@ export default function MonthlyScorecardWorkspace({ employees = [] }) {
                             : "bg-slate-100 text-slate-600"
                         }`}
                       >
-                        {k.is_active ? "Active" : "Inactive"}
+                        {k.is_active ? "Active" : "Deactive"}
                       </span>
-                      {!isLocked && (
+                      {!isLocked && canToggleKpis && (
                         <button
                           type="button"
                           disabled={busy}

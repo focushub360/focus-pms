@@ -108,9 +108,7 @@ def can_edit_archive_records(user: dict) -> bool:
 
 
 def can_approve_missed_calendar(user: dict) -> bool:
-    """Manoj Mohan (Head of Sales & Marketing) and Superadmin (excluding Kiran per PRD Table 3.5)."""
-    if is_kiran_account(user):
-        return False
+    """Manoj Mohan (Head of Sales & Marketing) and Superadmin (including Kiran Kulkarni)."""
     if user.get("is_super_admin"):
         return True
     perms = set(user.get("permissions") or [])

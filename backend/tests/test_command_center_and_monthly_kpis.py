@@ -467,9 +467,17 @@ async def run_tests():
         assert conv_row["weighted_score"] == 18.0
         assert conv_row["status"] == "On Track"
 
-        # 8. Optional KPI activation/deactivation (excluded when Deactive, retains target/actual/weight)
-        rcfg = await client.put("/api/monthly-kpis/config", headers=H(tok["kriti"]), json={
+        # 8. KPI activation/deactivation restricted strictly to Superadmin & HOD (excluded when Deactive, retains target/actual/weight)
+        assert (await client.put("/api/monthly-kpis/config", headers=H(tok["kriti"]), json={
             "month": "2026-11",
+            "items": [{"kpi_code": "PRJ_HANDOVER", "is_active": True}],
+        })).status_code == 403
+        assert (await client.put("/api/monthly-kpis/config", headers=H(tok["vijay"]), json={
+            "month": "2026-11",
+            "items": [{"kpi_code": "MIS_ACC", "is_active": False}],
+        })).status_code == 403
+        rcfg = await client.put("/api/monthly-kpis/config", headers=H(tok["manoj"]), json={
+            "user_id": "u-kriti", "month": "2026-11",
             "items": [{"kpi_code": "PRJ_HANDOVER", "is_active": True}],
         })
         assert rcfg.status_code == 200
@@ -481,9 +489,9 @@ async def run_tests():
         rsub_bad = await client.post("/api/monthly-kpis/submit", headers=H(tok["kriti"]), json={"month": "2026-11"})
         assert rsub_bad.status_code == 400 and "100%" in str(rsub_bad.json()["detail"])
 
-        # Deactivate optional KPI -> weight retained as 10 on row, but excluded from 100% active total!
-        rdeact = await client.put("/api/monthly-kpis/config", headers=H(tok["kriti"]), json={
-            "month": "2026-11",
+        # Superadmin/HOD deactivates KPI -> weight retained as 10 on row, but excluded from 100% active total!
+        rdeact = await client.put("/api/monthly-kpis/config", headers=H(tok["kiran"]), json={
+            "user_id": "u-kriti", "month": "2026-11",
             "items": [{"kpi_code": "PRJ_HANDOVER", "is_active": False}],
         })
         assert rdeact.status_code == 200 and rdeact.json()["active_weight_total"] == 100.0
@@ -558,60 +566,61 @@ async def run_tests():
         notif_types = {n["type"] for n in db.notifications.docs}
         assert {"SCORECARD_SUBMITTED", "SCORECARD_CONFIRMED", "SCORECARD_RETURNED", "SCORECARD_APPROVED", "KPI_TOGGLE_REQUEST"} <= notif_types
 
-        # 13. Daily Task Planning, Execution & Progress Submission (SRD AC-01 to AC-10)
+        # 13. Daily Task Planning, Checkmark Persistence & 11 PM IST Reporting Cutoff
         from datetime import datetime, timedelta, timezone
-        tomorrow_str = (datetime.now(timezone(timedelta(hours=5, minutes=30))) + timedelta(days=1)).strftime("%Y-%m-%d")
+        orig_now_ist = act_mod._now_ist
+        try:
+            act_mod._now_ist = lambda: datetime(2026, 12, 2, 10, 0, 0, tzinfo=act_mod.IST)
+            rep_date = "2026-12-02"
 
-        vijay_sheet_before = await client.get("/api/monthly-kpis?month=2026-11&user_id=u-vijay", headers=H(tok["vijay"]))
-        vijay_score_before = vijay_sheet_before.json()["overall_score"]
+            vijay_sheet_before = await client.get("/api/monthly-kpis?month=2026-11&user_id=u-vijay", headers=H(tok["vijay"]))
+            vijay_score_before = vijay_sheet_before.json()["overall_score"]
 
-        # AC-01 / AC-02: No valid tasks or task without timeframe -> 400
-        assert (await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={"date": tomorrow_str, "tasks": []})).status_code == 400
-        assert (await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={
-            "date": tomorrow_str, "tasks": [{"task_id": "t-no-tf", "description": "No timeframe task", "timeframe": "", "completed": True}],
-        })).status_code == 400
+            # No valid tasks or task without timeframe -> 400
+            assert (await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={"date": rep_date, "tasks": []})).status_code == 400
+            assert (await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={
+                "date": rep_date, "tasks": [{"task_id": "t-no-tf", "description": "No timeframe task", "timeframe": "", "completed": True}],
+            })).status_code == 400
 
-        # Create real calendar task for Vijay
-        rtask = await client.post("/api/calendar/events", headers=H(tok["vijay"]), json={
-            "title": "Prepare MIS report", "activity_type": "Task", "due_date": tomorrow_str, "due_time": "11:00",
-            "timeframe": f"{tomorrow_str} 11:00", "priority": "High",
-            "start_at": f"{tomorrow_str}T11:00:00+05:30", "end_at": f"{tomorrow_str}T11:30:00+05:30",
-        })
-        assert rtask.status_code == 200
-        tid1 = rtask.json()["id"]
+            # 10:00 AM IST: Create task & toggle checkmark -> persists across calendar reload
+            rtask = await client.post("/api/calendar/events", headers=H(tok["vijay"]), json={
+                "title": "Prepare MIS report", "activity_type": "Task", "due_date": rep_date, "due_time": "11:00",
+                "calendar_date": rep_date, "timeframe": f"{rep_date} 11:00", "priority": "High",
+                "start_at": f"{rep_date}T11:00:00+05:30", "end_at": f"{rep_date}T11:30:00+05:30",
+            })
+            assert rtask.status_code == 200
+            tid1 = rtask.json()["id"]
 
-        # AC-04: Valid tasks exist, 0 checked -> accepted, 0%
-        tasks_10 = [{"task_id": tid1, "description": "Prepare MIS report", "timeframe": f"{tomorrow_str} 11:00", "priority": "High", "completed": False}] + [
-            {"task_id": f"t-{i}", "description": f"Task {i}", "timeframe": f"{tomorrow_str} {12 + (i % 6)}:00", "priority": "Medium", "completed": False}
-            for i in range(2, 11)
-        ]
-        rs0 = await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={"date": tomorrow_str, "tasks": tasks_10})
-        assert rs0.status_code == 200, rs0.text
-        l0 = rs0.json()["latest"]
-        assert l0["total_tasks"] == 10 and l0["completed_tasks"] == 0 and l0["uncleared_tasks"] == 10 and l0["completion_pct"] == 0.0
+            rchk = await client.patch(f"/api/calendar/events/{tid1}/task-progress", headers=H(tok["vijay"]), json={"status": "Completed"})
+            assert rchk.status_code == 200 and rchk.json()["status"] == "Completed"
+            reloaded = [e for e in (await client.get(f"/api/calendar/events?start={rep_date}&end={rep_date}&scope=mine", headers=H(tok["vijay"]))).json() if e["id"] == tid1]
+            assert reloaded and reloaded[0]["status"] == "Completed", "Checkmark must persist across reload"
 
-        # AC-05 / AC-09: 3 of 10 checked -> 30%, prior submission retained in history
-        for i in range(3):
-            tasks_10[i]["completed"] = True
-        rs3 = await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={"date": tomorrow_str, "tasks": tasks_10})
-        assert rs3.status_code == 200
-        l3 = rs3.json()["latest"]
-        assert l3["completed_tasks"] == 3 and l3["uncleared_tasks"] == 7 and l3["completion_pct"] == 30.0
-        assert len(rs3.json()["history"]) == 2
+            # 10:59 PM IST: Update task & submit before 11:00 PM IST -> Submitted & locked
+            act_mod._now_ist = lambda: datetime(2026, 12, 2, 22, 59, 0, tzinfo=act_mod.IST)
+            assert (await client.patch(f"/api/calendar/events/{tid1}/task-progress", headers=H(tok["vijay"]), json={"status": "Planned"})).status_code == 200
+            assert (await client.patch(f"/api/calendar/events/{tid1}/task-progress", headers=H(tok["vijay"]), json={"status": "Completed"})).status_code == 200
 
-        # AC-06: 10 of 10 checked -> 100%, uncleared = 0, history count = 3
-        for t in tasks_10:
-            t["completed"] = True
-        rs10 = await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={"date": tomorrow_str, "tasks": tasks_10})
-        assert rs10.status_code == 200
-        l10 = rs10.json()["latest"]
-        assert l10["completed_tasks"] == 10 and l10["uncleared_tasks"] == 0 and l10["completion_pct"] == 100.0
-        assert len(rs10.json()["history"]) == 3
+            tasks_10 = [{"task_id": tid1, "description": "Prepare MIS report", "timeframe": f"{rep_date} 11:00", "priority": "High", "completed": True}] + [
+                {"task_id": f"t-{i}", "description": f"Task {i}", "timeframe": f"{rep_date} {12 + (i % 6)}:00", "priority": "Medium", "completed": (i <= 3)}
+                for i in range(2, 11)
+            ]
+            rs = await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={"date": rep_date, "tasks": tasks_10})
+            assert rs.status_code == 200, rs.text
+            assert rs.json()["report_state"]["status"] == "Submitted"
+            assert rs.json()["report_state"]["editable"] is False
+            assert rs.json()["latest"]["completed_tasks"] == 3 and rs.json()["latest"]["completion_pct"] == 30.0
 
-        # AC-10: KPI actual achievement remains unchanged after task submissions
-        vijay_sheet_after = await client.get("/api/monthly-kpis?month=2026-11&user_id=u-vijay", headers=H(tok["vijay"]))
-        assert vijay_sheet_after.json()["overall_score"] == vijay_score_before
-        assert "DAILY_TASK_PROGRESS_SUBMITTED" in {l["action"] for l in db.audit_logs.docs}
+            # Read-only after submission: employee cannot toggle checkmark, add task, or re-submit for submitted date
+            assert (await client.patch(f"/api/calendar/events/{tid1}/task-progress", headers=H(tok["vijay"]), json={"status": "Planned"})).status_code == 403
+            assert (await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={"date": rep_date, "tasks": tasks_10})).status_code == 403
+
+            # KPI actual achievement remains unchanged after task submissions
+            vijay_sheet_after = await client.get("/api/monthly-kpis?month=2026-11&user_id=u-vijay", headers=H(tok["vijay"]))
+            assert vijay_sheet_after.json()["overall_score"] == vijay_score_before
+            assert {"DAILY_TASK_PROGRESS_UPDATED", "DAILY_TASK_PROGRESS_SUBMITTED"} <= {l["action"] for l in db.audit_logs.docs}
+        finally:
+            act_mod._now_ist = orig_now_ist
 
         # 14. Calendar Default Cleanup & Daily Sales Meet Recurrence + 2nd Saturday Off Day
         # Seed stale system/proto records plus a genuine employee activity, then verify cleanup
@@ -720,113 +729,177 @@ async def run_tests():
         assert any(c["id"] == camp_id and c.get("owner_name") == "Kriti Singh" for c in camps_list)
         assert (await client.delete(f"/api/campaigns/{camp_id}", headers=H(tok["kriti"]))).status_code == 200
 
-        # 15d. Calendar Edit/Delete RBAC + Missed Submission Detection, Notifications, Lock & Late Approval
+        # 15d. Calendar Edit/Delete RBAC + 11:00 PM IST Date-Wise Reporting Lock & Independent Late Approval (Manoj OR Kiran)
         past_date = "2026-11-25"
-        rt_late1 = await client.post("/api/calendar/events", headers=H(tok["vijay"]), json={
-            "title": "Overdue Client Call", "activity_type": "Task", "due_date": past_date, "due_time": "09:00",
-            "timeframe": f"{past_date} 09:00", "priority": "High",
-            "start_at": f"{past_date}T09:00:00+05:30", "end_at": f"{past_date}T09:30:00+05:30",
-        })
-        rt_late2 = await client.post("/api/calendar/events", headers=H(tok["vijay"]), json={
-            "title": "Overdue Follow-up 2", "activity_type": "Task", "due_date": past_date, "due_time": "10:00",
-            "timeframe": f"{past_date} 10:00", "priority": "Medium",
-            "start_at": f"{past_date}T10:00:00+05:30", "end_at": f"{past_date}T10:30:00+05:30",
-        })
-        assert rt_late1.status_code == 200 and rt_late2.status_code == 200
-        ltid1, ltid2 = rt_late1.json()["id"], rt_late2.json()["id"]
+        other_open_date = "2026-12-03"
+        orig_now = act_mod._now_ist
+        try:
+            # Create tasks for past_date during its Draft window
+            act_mod._now_ist = lambda: datetime(2026, 11, 25, 10, 0, 0, tzinfo=act_mod.IST)
+            rt_late1 = await client.post("/api/calendar/events", headers=H(tok["vijay"]), json={
+                "title": "Overdue Client Call", "activity_type": "Task", "due_date": past_date, "due_time": "09:00",
+                "calendar_date": past_date, "timeframe": f"{past_date} 09:00", "priority": "High",
+                "start_at": f"{past_date}T09:00:00+05:30", "end_at": f"{past_date}T09:30:00+05:30",
+            })
+            rt_late2 = await client.post("/api/calendar/events", headers=H(tok["vijay"]), json={
+                "title": "Overdue Follow-up 2", "activity_type": "Task", "due_date": past_date, "due_time": "10:00",
+                "calendar_date": past_date, "timeframe": f"{past_date} 10:00", "priority": "Medium",
+                "start_at": f"{past_date}T10:00:00+05:30", "end_at": f"{past_date}T10:30:00+05:30",
+            })
+            assert rt_late1.status_code == 200 and rt_late2.status_code == 200
+            ltid1, ltid2 = rt_late1.json()["id"], rt_late2.json()["id"]
 
-        # Calendar Edit & Delete restricted to Superadmin, Kiran, Manoj
-        assert (await client.patch(f"/api/calendar/events/{ltid1}", headers=H(tok["vijay"]), json={"title": "Hacked", "start_at": f"{past_date}T09:00:00+05:30", "end_at": f"{past_date}T09:30:00+05:30"})).status_code == 403
-        assert (await client.delete(f"/api/calendar/events/{ltid1}", headers=H(tok["vijay"]))).status_code == 403
-        assert (await client.patch(f"/api/calendar/events/{ltid1}", headers=H(tok["kiran"]), json={
-            "title": "Overdue Client Call (Checked)", "activity_type": "Task", "due_date": past_date, "due_time": "09:00",
-            "timeframe": f"{past_date} 09:00", "priority": "High",
-            "start_at": f"{past_date}T09:00:00+05:30", "end_at": f"{past_date}T09:30:00+05:30",
-        })).status_code == 200
+            # Advance server IST clock to 11:01 PM IST on past_date (Deadline Missed)
+            act_mod._now_ist = lambda: datetime(2026, 11, 25, 23, 1, 0, tzinfo=act_mod.IST)
 
-        # Missed status generates notifications for employee, Manoj Mohan, and Superadmin
-        ms = await client.get(f"/api/calendar/missed-status?date={past_date}", headers=H(tok["vijay"]))
-        assert ms.status_code == 200
-        assert {m["task_id"] for m in ms.json()["missed_tasks"]} >= {ltid1, ltid2}
-        missed_notifs = [n for n in db.notifications.docs if n.get("type") == "CALENDAR_MISSED"]
-        assert {n["user_id"] for n in missed_notifs} >= {"u-vijay", "u-manoj", "u-kiran"}
-        manoj_notifs = (await client.get("/api/notifications", headers=H(tok["manoj"]))).json()
-        assert any(n.get("type") == "CALENDAR_MISSED" for n in manoj_notifs)
+            # Calendar Edit & Delete restricted to Superadmin, Kiran, Manoj
+            assert (await client.patch(f"/api/calendar/events/{ltid1}", headers=H(tok["vijay"]), json={"title": "Hacked", "start_at": f"{past_date}T09:00:00+05:30", "end_at": f"{past_date}T09:30:00+05:30"})).status_code == 403
+            assert (await client.delete(f"/api/calendar/events/{ltid1}", headers=H(tok["vijay"]))).status_code == 403
+            assert (await client.patch(f"/api/calendar/events/{ltid1}", headers=H(tok["kiran"]), json={
+                "title": "Overdue Client Call (Checked)", "activity_type": "Task", "due_date": past_date, "due_time": "09:00",
+                "timeframe": f"{past_date} 09:00", "priority": "High",
+                "start_at": f"{past_date}T09:00:00+05:30", "end_at": f"{past_date}T09:30:00+05:30",
+            })).status_code == 200
 
-        # Submitting past-deadline tasks is locked (403)
-        sub_locked = await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={
-            "date": past_date,
-            "tasks": [{"task_id": ltid1, "description": "Overdue Client Call", "timeframe": f"{past_date} 09:00", "completed": True}],
-        })
-        assert sub_locked.status_code == 403
+            # Date status is Deadline Missed + notifications sent to employee, Manoj, Kiran
+            ms = await client.get(f"/api/calendar/missed-status?date={past_date}", headers=H(tok["vijay"]))
+            assert ms.status_code == 200 and ms.json()["report_state"]["status"] == "Deadline Missed"
+            assert ms.json()["report_state"]["editable"] is False
+            missed_notifs = [n for n in db.notifications.docs if n.get("type") == "CALENDAR_MISSED"]
+            assert {n["user_id"] for n in missed_notifs} >= {"u-vijay", "u-manoj", "u-kiran"}
+            manoj_notifs = (await client.get("/api/notifications", headers=H(tok["manoj"]))).json()
+            assert any(n.get("type") == "CALENDAR_MISSED" for n in manoj_notifs)
 
-        # Employee requests late approval for ltid1 ONLY
-        req1 = await client.post("/api/calendar/missed-approvals", headers=H(tok["vijay"]), json={
-            "task_id": ltid1, "activity_date": past_date,
-            "activity_details": "Overdue Client Call completed offline",
-            "timeframe": f"{past_date} 09:00",
-            "reason": "Client rescheduled call to evening",
-        })
-        assert req1.status_code == 200, req1.text
-        req1_id = req1.json()["id"]
+            # 11:01 PM IST lock: employee CANNOT add task, toggle checkmark, or submit for past_date
+            assert (await client.post("/api/calendar/events", headers=H(tok["vijay"]), json={
+                "title": "Blocked Task", "activity_type": "Task", "due_date": past_date, "due_time": "14:00",
+                "calendar_date": past_date, "timeframe": f"{past_date} 14:00",
+                "start_at": f"{past_date}T14:00:00+05:30", "end_at": f"{past_date}T14:30:00+05:30",
+            })).status_code == 403
+            assert (await client.patch(f"/api/calendar/events/{ltid1}/task-progress", headers=H(tok["vijay"]), json={"status": "Completed"})).status_code == 403
+            assert (await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={
+                "date": past_date,
+                "tasks": [{"task_id": ltid1, "description": "Overdue Client Call", "timeframe": f"{past_date} 09:00", "completed": True}],
+            })).status_code == 403
 
-        # Kiran is NOT allowed to approve/reject missed calendar requests (403); Manoj & Superadmin are allowed
-        assert (await client.post(
-            f"/api/calendar/missed-approvals/{req1_id}/decide",
-            headers=H(tok["kiran"]),
-            json={"decision": "APPROVED", "comments": "Trying"},
-        )).status_code == 403
+            # Per-date isolation: future/other open date (2026-12-03) remains Draft & unlocked
+            assert (await client.post("/api/calendar/events", headers=H(tok["vijay"]), json={
+                "title": "Next Week Task", "activity_type": "Task", "due_date": other_open_date, "due_time": "10:00",
+                "calendar_date": other_open_date, "timeframe": f"{other_open_date} 10:00",
+                "start_at": f"{other_open_date}T10:00:00+05:30", "end_at": f"{other_open_date}T10:30:00+05:30",
+            })).status_code == 200
 
-        # Mandatory approver comment check
-        assert (await client.post(
-            f"/api/calendar/missed-approvals/{req1_id}/decide",
-            headers=H(tok["manoj"]),
-            json={"decision": "REJECTED", "comments": "   "},
-        )).status_code == 400
+            # Employee requests late approval for past_date -> visible to BOTH Manoj & Kiran; duplicate pending blocked (400)
+            req1 = await client.post("/api/calendar/missed-approvals", headers=H(tok["vijay"]), json={
+                "task_id": ltid1, "activity_date": past_date,
+                "activity_details": "Daily activity report for 2026-11-25",
+                "timeframe": f"{past_date} 23:00",
+                "reason": "Client visit overran past 11 PM IST",
+            })
+            assert req1.status_code == 200, req1.text
+            req1_id = req1.json()["id"]
+            assert req1.json()["employee_department"]
+            assert (await client.post("/api/calendar/missed-approvals", headers=H(tok["vijay"]), json={
+                "activity_date": past_date, "reason": "Duplicate attempt",
+            })).status_code == 400
 
-        # Manoj rejects req1 -> ltid1 remains locked
-        rej = await client.post(
-            f"/api/calendar/missed-approvals/{req1_id}/decide",
-            headers=H(tok["manoj"]),
-            json={"decision": "REJECTED", "comments": "Need call summary first"},
-        )
-        assert rej.status_code == 200 and rej.json()["status"] == "REJECTED"
-        assert (await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={
-            "date": past_date,
-            "tasks": [{"task_id": ltid1, "description": "Overdue Client Call", "timeframe": f"{past_date} 09:00", "completed": True}],
-        })).status_code == 403
+            manoj_pending = (await client.get("/api/calendar/missed-approvals?status=PENDING", headers=H(tok["manoj"]))).json()
+            kiran_pending = (await client.get("/api/calendar/missed-approvals?status=PENDING", headers=H(tok["kiran"]))).json()
+            assert any(r["id"] == req1_id for r in manoj_pending) and any(r["id"] == req1_id for r in kiran_pending)
 
-        # Vijay re-requests & Manoj approves ltid1 -> unlocks ltid1 ONLY (ltid2 remains locked)
-        req2 = await client.post("/api/calendar/missed-approvals", headers=H(tok["vijay"]), json={
-            "task_id": ltid1, "activity_date": past_date,
-            "activity_details": "Client call summary attached",
-            "timeframe": f"{past_date} 09:00",
-            "reason": "Attached MOM after client call",
-        })
-        assert req2.status_code == 200
-        app2 = await client.post(
-            f"/api/calendar/missed-approvals/{req2.json()['id']}/decide",
-            headers=H(tok["manoj"]),
-            json={"decision": "APPROVED", "comments": "Verified MOM with client"},
-        )
-        assert app2.status_code == 200 and app2.json()["status"] == "APPROVED"
+            # Mandatory approver comment & self-approval guard
+            assert (await client.post(
+                f"/api/calendar/missed-approvals/{req1_id}/decide",
+                headers=H(tok["manoj"]),
+                json={"decision": "REJECTED", "comments": "   "},
+            )).status_code == 400
 
-        # Submitting with unapproved ltid2 still fails (403), while submitting approved ltid1 succeeds (200)
-        assert (await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={
-            "date": past_date,
-            "tasks": [
-                {"task_id": ltid1, "description": "Overdue Client Call", "timeframe": f"{past_date} 09:00", "completed": True},
-                {"task_id": ltid2, "description": "Overdue Follow-up 2", "timeframe": f"{past_date} 10:00", "completed": True},
-            ],
-        })).status_code == 403
-        sub_unlocked = await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={
-            "date": past_date,
-            "tasks": [{"task_id": ltid1, "description": "Overdue Client Call", "timeframe": f"{past_date} 09:00", "completed": True}],
-        })
-        assert sub_unlocked.status_code == 200, sub_unlocked.text
+            # Manoj rejects req1 -> date remains locked, Kiran cannot re-decide already-decided request (400)
+            rej = await client.post(
+                f"/api/calendar/missed-approvals/{req1_id}/decide",
+                headers=H(tok["manoj"]),
+                json={"decision": "REJECTED", "comments": "Need call summary first"},
+            )
+            assert rej.status_code == 200 and rej.json()["status"] == "REJECTED"
+            assert (await client.post(
+                f"/api/calendar/missed-approvals/{req1_id}/decide",
+                headers=H(tok["kiran"]),
+                json={"decision": "APPROVED", "comments": "Second approver override"},
+            )).status_code == 400
+            assert (await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={
+                "date": past_date,
+                "tasks": [{"task_id": ltid1, "description": "Overdue Client Call", "timeframe": f"{past_date} 09:00", "completed": True}],
+            })).status_code == 403
+
+            # Vijay re-requests & Kiran Kulkarni (Super Admin) approves INDEPENDENTLY (no dual approval needed!)
+            req2 = await client.post("/api/calendar/missed-approvals", headers=H(tok["vijay"]), json={
+                "task_id": ltid1, "activity_date": past_date,
+                "activity_details": "Client call summary attached",
+                "timeframe": f"{past_date} 23:00",
+                "reason": "Attached MOM after client call",
+            })
+            assert req2.status_code == 200
+            req2_id = req2.json()["id"]
+            app2 = await client.post(
+                f"/api/calendar/missed-approvals/{req2_id}/decide",
+                headers=H(tok["kiran"]),
+                json={"decision": "APPROVED", "comments": "Verified MOM with client"},
+            )
+            assert app2.status_code == 200 and app2.json()["status"] == "APPROVED"
+
+            # Immediately removed from Manoj's pending queue & Manoj cannot act on decided request
+            assert not any(r["id"] == req2_id for r in (await client.get("/api/calendar/missed-approvals?status=PENDING", headers=H(tok["manoj"]))).json())
+            assert (await client.post(
+                f"/api/calendar/missed-approvals/{req2_id}/decide",
+                headers=H(tok["manoj"]),
+                json={"decision": "REJECTED", "comments": "Too late"},
+            )).status_code == 400
+
+            # Now past_date is temporarily unlocked: employee can tick checkmarks & submit -> Late Submitted & re-locked!
+            assert (await client.patch(f"/api/calendar/events/{ltid1}/task-progress", headers=H(tok["vijay"]), json={"status": "Completed"})).status_code == 200
+            sub_unlocked = await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={
+                "date": past_date,
+                "tasks": [
+                    {"task_id": ltid1, "description": "Overdue Client Call", "timeframe": f"{past_date} 09:00", "completed": True},
+                    {"task_id": ltid2, "description": "Overdue Follow-up 2", "timeframe": f"{past_date} 10:00", "completed": True},
+                ],
+            })
+            assert sub_unlocked.status_code == 200, sub_unlocked.text
+            assert sub_unlocked.json()["report_state"]["status"] == "Late Submitted"
+            assert sub_unlocked.json()["report_state"]["editable"] is False
+            # Temporary unlock expired upon submission -> further edit/submit blocked (403)
+            assert (await client.patch(f"/api/calendar/events/{ltid1}/task-progress", headers=H(tok["vijay"]), json={"status": "Planned"})).status_code == 403
+            assert (await client.post("/api/calendar/tasks/submit", headers=H(tok["vijay"]), json={
+                "date": past_date,
+                "tasks": [{"task_id": ltid1, "description": "Overdue Client Call", "timeframe": f"{past_date} 09:00", "completed": True}],
+            })).status_code == 403
+
+            # Authorised reopening by Manoj + self-approval guard on own request
+            assert (await client.post(
+                f"/api/calendar/reports/u-vijay/{past_date}/reopen",
+                headers=H(tok["manoj"]),
+                json={"comments": "Reopened for final correction"},
+            )).status_code == 200
+            req_manoj = await client.post("/api/calendar/missed-approvals", headers=H(tok["manoj"]), json={
+                "activity_date": past_date, "reason": "Manoj missed own date",
+            })
+            assert req_manoj.status_code == 200
+            assert (await client.post(
+                f"/api/calendar/missed-approvals/{req_manoj.json()['id']}/decide",
+                headers=H(tok["manoj"]),
+                json={"decision": "APPROVED", "comments": "Self approve attempt"},
+            )).status_code == 403
+        finally:
+            act_mod._now_ist = orig_now
 
         final_audits = {l["action"] for l in db.audit_logs.docs}
-        assert {"CALENDAR_LATE_SUBMISSION_REQUESTED", "CALENDAR_LATE_SUBMISSION_REJECTED", "CALENDAR_LATE_SUBMISSION_APPROVED"} <= final_audits
+        assert {
+            "CALENDAR_LATE_SUBMISSION_REQUESTED",
+            "CALENDAR_LATE_SUBMISSION_REJECTED",
+            "CALENDAR_LATE_SUBMISSION_APPROVED",
+            "CALENDAR_LATE_REPORT_SUBMITTED",
+            "CALENDAR_REPORT_REOPENED",
+        } <= final_audits
 
         # 16. Database cleanup (preserve only users, roles, permissions & catalog metadata) & 100% dynamic zero-state verification
         from scripts.reset_non_user_data import PRESERVED_COLLECTIONS

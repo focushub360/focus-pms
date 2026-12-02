@@ -23,6 +23,16 @@ HOD_CONFIG_PERMS = ("TARGETS_CONFIGURE", "HOD_VIEW", "SYSTEM_ADMIN")
 HOD_VIEW_PERMS = ("TARGETS_CONFIGURE", "HOD_VIEW", "MANAGEMENT_BOARD_VIEW", "TEAM_PERFORMANCE_VIEW", "SYSTEM_ADMIN")
 
 
+def _can_toggle_kpis(user: dict) -> bool:
+    """Only Superadmin and HOD (Manoj Mohan) may activate or deactivate KPIs."""
+    if user.get("is_super_admin"):
+        return True
+    roles = set(user.get("role_codes") or [])
+    if roles & {"SYSTEM_ADMINISTRATOR", "HEAD_OF_DEPARTMENT"}:
+        return True
+    return has_permission(user, "HOD_VIEW") or has_permission(user, "SYSTEM_ADMIN")
+
+
 def _fy_of(month: str) -> str:
     y, m = int(month[:4]), int(month[5:7])
     start = y if m >= 4 else y - 1
@@ -543,7 +553,8 @@ class ConfigUpdateIn(BaseModel):
 async def update_monthly_config(payload: ConfigUpdateIn, user: dict = Depends(get_current_user)):
     uid = payload.user_id or user["id"]
     is_manager = any(has_permission(user, p) for p in HOD_CONFIG_PERMS)
-    if uid != user["id"] and not is_manager:
+    can_toggle = _can_toggle_kpis(user)
+    if uid != user["id"] and not is_manager and not can_toggle:
         raise HTTPException(status_code=403, detail="Not authorised to configure another employee's KPIs")
 
     target_user = await db.users.find_one({"id": uid}, {"_id": 0, "password_hash": 0})
@@ -577,10 +588,10 @@ async def update_monthly_config(payload: ConfigUpdateIn, user: dict = Depends(ge
         if not cfg:
             continue
         if cfg.is_active is not None and bool(k.get("is_active", True)) != bool(cfg.is_active):
-            if not (k.get("is_optional") or k.get("is_project_kpi")) and not is_manager:
+            if not can_toggle:
                 raise HTTPException(
                     status_code=403,
-                    detail="Only HOD or Admin can activate/deactivate core KPIs; employees can request a toggle",
+                    detail="Only Superadmin or HOD can activate/deactivate KPIs",
                 )
             prev_cfg[f"{k['kpi_code']}.is_active"] = bool(k.get("is_active", True))
             k["is_active"] = bool(cfg.is_active)

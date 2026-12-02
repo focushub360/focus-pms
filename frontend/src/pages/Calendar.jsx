@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState, useMemo } from "react";
+import React, { useCallback, useEffect, useState, useMemo, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   ChevronLeft,
@@ -47,13 +47,14 @@ export default function CalendarPage() {
   // Data states
   const [backendEvents, setBackendEvents] = useState([]);
   const [customTasks, setCustomTasks] = useState([]);
-  const [submissionData, setSubmissionData] = useState({ latest: null, history: [] });
-  const [missedStatus, setMissedStatus] = useState({ missed_tasks: [], approvals: [] });
+  const [submissionData, setSubmissionData] = useState({ latest: null, history: [], report_state: null });
+  const [missedStatus, setMissedStatus] = useState({ missed_tasks: [], approvals: [], report_state: null });
   const [lateRequests, setLateRequests] = useState([]);
   const [submittingTasks, setSubmittingTasks] = useState(false);
   const [submitTaskError, setSubmitTaskError] = useState("");
   const [meta, setMeta] = useState(null);
   const [dlg, setDlg] = useState(null);
+  const pendingMutationsRef = useRef({});
 
   useEffect(() => {
     if (searchParams.get("tab") === "approvals") setPageTab("approvals");
@@ -98,8 +99,12 @@ export default function CalendarPage() {
   const loadSubmissions = useCallback(() => {
     api
       .get("/calendar/tasks/submissions", { params: { date: selectedDate } })
-      .then((r) => setSubmissionData({ latest: r.data?.latest || null, history: r.data?.history || [] }))
-      .catch(() => setSubmissionData({ latest: null, history: [] }));
+      .then((r) => setSubmissionData({
+        latest: r.data?.latest || null,
+        history: r.data?.history || [],
+        report_state: r.data?.report_state || null,
+      }))
+      .catch(() => setSubmissionData({ latest: null, history: [], report_state: null }));
   }, [selectedDate]);
 
   const loadMissed = useCallback(() => {
@@ -108,13 +113,22 @@ export default function CalendarPage() {
       .then((r) => setMissedStatus({
         missed_tasks: r.data?.missed_tasks || [],
         approvals: r.data?.approvals || [],
+        report_state: r.data?.report_state || null,
       }))
-      .catch(() => setMissedStatus({ missed_tasks: [], approvals: [] }));
+      .catch(() => setMissedStatus({ missed_tasks: [], approvals: [], report_state: null }));
     api
       .get("/calendar/missed-approvals")
       .then((r) => setLateRequests(r.data || []))
       .catch(() => setLateRequests([]));
   }, [selectedDate]);
+
+  const reportState = missedStatus.report_state || submissionData.report_state || {
+    activity_date: selectedDate,
+    status: "Draft",
+    editable: true,
+    can_submit: true,
+    can_request_approval: false,
+  };
 
   useEffect(() => {
     setSubmitTaskError("");
@@ -176,7 +190,7 @@ export default function CalendarPage() {
   const checklistTasks = useMemo(() => {
     return filteredEvents
       .filter((e) => {
-        const isTask = e.activity_type === "Task" || e.metric_target !== undefined;
+        const isTask = e.activity_type === "Task" || (e.metric_target !== null && e.metric_target !== undefined);
         const eDate = e.calendar_date || keyOf(e.start_at);
         return isTask && eDate === selectedDate;
       })
@@ -187,23 +201,48 @@ export default function CalendarPage() {
       });
   }, [filteredEvents, selectedDate]);
 
-  // Instant optimistic toggle
-  const handleToggleComplete = useCallback((taskId, nextStatus) => {
+  // Persisted checkbox toggle (respects 11 PM IST lock & flushes in-flight additions)
+  const handleToggleComplete = useCallback(async (taskId, nextStatus) => {
+    if (reportState?.editable === false) {
+      toast.error(`Cannot modify tasks for ${selectedDate} (${reportState.status}).`);
+      return;
+    }
     const updater = (prev) =>
       prev.map((item) => (item.id === taskId ? { ...item, status: nextStatus } : item));
 
     setBackendEvents(updater);
     setCustomTasks(updater);
 
-    const isLocalOnly = /^(proto-|rel-|task-)/.test(String(taskId));
-    if (!isLocalOnly) {
-      api.patch(`/calendar/events/${taskId}/task-progress`, { status: nextStatus }).catch(() => {});
+    const sid = String(taskId);
+    if (sid.startsWith("task-")) {
+      pendingMutationsRef.current[sid] = {
+        ...(pendingMutationsRef.current[sid] || {}),
+        status: nextStatus,
+      };
+      toast.success(nextStatus === "Completed" ? "Marked completed" : "Marked open");
+      return;
     }
-    toast.success(nextStatus === "Completed" ? "Marked completed" : "Marked open");
-  }, []);
+    if (/^(proto-|rel-)/.test(sid)) return;
 
-  // Instant optimistic quantitative metric update
-  const handleUpdateMetric = useCallback((taskId, currentVal, targetVal) => {
+    try {
+      const r = await api.patch(`/calendar/events/${taskId}/task-progress`, { status: nextStatus });
+      if (r.data?.id) {
+        setBackendEvents((prev) => prev.map((it) => (it.id === taskId ? r.data : it)));
+      }
+      toast.success(nextStatus === "Completed" ? "Marked completed" : "Marked open");
+    } catch (e) {
+      toast.error(errMsg(e));
+      loadEvents();
+      loadMissed();
+    }
+  }, [reportState, selectedDate, loadEvents, loadMissed]);
+
+  // Persisted metric update
+  const handleUpdateMetric = useCallback(async (taskId, currentVal, targetVal) => {
+    if (reportState?.editable === false) {
+      toast.error(`Cannot update metrics for ${selectedDate} (${reportState.status}).`);
+      return;
+    }
     const isNowCompleted = targetVal ? currentVal >= targetVal : false;
     const updater = (prev) =>
       prev.map((item) =>
@@ -219,16 +258,33 @@ export default function CalendarPage() {
     setBackendEvents(updater);
     setCustomTasks(updater);
 
-    const isLocalOnly = /^(proto-|rel-|task-)/.test(String(taskId));
-    if (!isLocalOnly) {
-      api.patch(`/calendar/events/${taskId}/task-progress`, {
-        metric_current: currentVal,
-        status: isNowCompleted ? "Completed" : undefined,
-      }).catch(() => {});
+    const sid = String(taskId);
+    const body = {
+      metric_current: currentVal,
+      ...(isNowCompleted ? { status: "Completed" } : {}),
+    };
+    if (sid.startsWith("task-")) {
+      pendingMutationsRef.current[sid] = {
+        ...(pendingMutationsRef.current[sid] || {}),
+        ...body,
+      };
+      return;
     }
-  }, []);
+    if (/^(proto-|rel-)/.test(sid)) return;
 
-  // Persist new checklist task to backend with defined timeframe (due date + due time)
+    try {
+      const r = await api.patch(`/calendar/events/${taskId}/task-progress`, body);
+      if (r.data?.id) {
+        setBackendEvents((prev) => prev.map((it) => (it.id === taskId ? r.data : it)));
+      }
+    } catch (e) {
+      toast.error(errMsg(e));
+      loadEvents();
+      loadMissed();
+    }
+  }, [reportState, selectedDate, loadEvents, loadMissed]);
+
+  // Persist new checklist task to backend and flush any queued checkbox/metric toggles
   const handleAddChecklistTask = useCallback(async (taskData) => {
     const dueDate = taskData.due_date || selectedDate;
     const dueTime = taskData.due_time || "";
@@ -258,12 +314,24 @@ export default function CalendarPage() {
     try {
       const r = await api.post("/calendar/events", newTask);
       if (r.data?.id) {
+        let saved = r.data;
+        const pending = pendingMutationsRef.current[tempId];
+        delete pendingMutationsRef.current[tempId];
+        if (pending && (pending.status || pending.metric_current !== undefined)) {
+          try {
+            const pRes = await api.patch(`/calendar/events/${saved.id}/task-progress`, pending);
+            if (pRes.data?.id) saved = pRes.data;
+          } catch {}
+        }
         setCustomTasks((prev) => prev.filter((x) => x.id !== tempId));
-        setBackendEvents((prev) => [r.data, ...prev]);
+        setBackendEvents((prev) => [saved, ...prev]);
         loadMissed();
       }
     } catch (e) {
+      delete pendingMutationsRef.current[tempId];
+      setCustomTasks((prev) => prev.filter((x) => x.id !== tempId));
       toast.error(errMsg(e));
+      loadMissed();
     }
   }, [selectedDate, loadMissed]);
 
@@ -275,10 +343,15 @@ export default function CalendarPage() {
         date: selectedDate,
         tasks: tasksPayload,
       });
-      setSubmissionData({ latest: r.data.latest, history: r.data.history || [] });
+      setSubmissionData({
+        latest: r.data.latest,
+        history: r.data.history || [],
+        report_state: r.data.report_state || null,
+      });
       toast.success(
-        `Submitted ${r.data.latest.completed_tasks}/${r.data.latest.total_tasks} tasks (${r.data.latest.completion_pct}%)`
+        `${r.data.report_state?.status || "Submitted"}: ${r.data.latest.completed_tasks}/${r.data.latest.total_tasks} tasks (${r.data.latest.completion_pct}%)`
       );
+      loadEvents();
       loadMissed();
     } catch (e) {
       const msg = errMsg(e);
@@ -288,10 +361,10 @@ export default function CalendarPage() {
     } finally {
       setSubmittingTasks(false);
     }
-  }, [selectedDate, loadMissed]);
+  }, [selectedDate, loadEvents, loadMissed]);
 
   const handleRequestLateApproval = useCallback(async (task, details, reason) => {
-    const cleanDetails = (details || task.title || "Calendar activity").trim();
+    const cleanDetails = (details || task?.title || `Daily activity report for ${selectedDate}`).trim();
     const cleanReason = (reason || "").trim();
     if (cleanReason.length < 3) {
       toast.error("Please provide a reason of at least 3 characters.");
@@ -299,20 +372,21 @@ export default function CalendarPage() {
     }
     try {
       await api.post("/calendar/missed-approvals", {
-        task_id: task.id,
+        task_id: task?.id || null,
         activity_date: selectedDate,
-        activity_details: cleanDetails.length >= 2 ? cleanDetails : "Calendar activity",
-        timeframe: task.timeframe || `${task.due_date || selectedDate} ${task.due_time || ""}`.trim(),
+        activity_details: cleanDetails,
+        timeframe: task?.timeframe || `${selectedDate} 23:00`,
         reason: cleanReason,
       });
-      toast.success("Late approval request submitted to Manoj Mohan / Superadmin");
+      toast.success("Late approval request sent to Manoj Mohan & Kiran Kulkarni");
+      loadSubmissions();
       loadMissed();
       return true;
     } catch (e) {
       toast.error(errMsg(e));
       return false;
     }
-  }, [selectedDate, loadMissed]);
+  }, [selectedDate, loadSubmissions, loadMissed]);
 
   // Fast date selection
   const handleSelectDate = useCallback((dateKey) => {
@@ -565,6 +639,7 @@ export default function CalendarPage() {
               tasks={checklistTasks}
               selectedDate={selectedDate}
               submissionData={submissionData}
+              reportState={reportState}
               missedTasks={missedStatus.missed_tasks}
               lateApprovals={missedStatus.approvals}
               submitting={submittingTasks}

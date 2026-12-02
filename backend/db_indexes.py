@@ -47,7 +47,9 @@ INDEX_SPECIFICATIONS = [
     ("activities", [("activity_type", 1)], {"name": "idx_activities_type"}),
     ("activities", [("is_deleted", 1)], {"name": "idx_activities_is_deleted"}),
     ("daily_task_submissions", [("user_id", 1), ("date", 1), ("submitted_at", -1)], {"name": "idx_daily_task_sub_user_date"}),
+    ("daily_calendar_reports", [("user_id", 1), ("activity_date", 1)], {"unique": True, "name": "idx_daily_cal_reports_user_date_unique"}),
     ("calendar_late_approvals", [("user_id", 1), ("activity_date", 1), ("task_id", 1)], {"name": "idx_cal_late_app_user_date_task"}),
+    ("calendar_late_approvals", [("user_id", 1), ("activity_date", 1), ("status", 1)], {"name": "idx_cal_late_app_user_date_status"}),
     ("calendar_late_approvals", [("status", 1), ("requested_at", -1)], {"name": "idx_cal_late_app_status_req"}),
 
     # Sales CRM: Opportunities

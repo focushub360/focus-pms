@@ -176,6 +176,10 @@ async def _norm(p: EventIn, user: dict, current_owner: Optional[str] = None) -> 
 async def create_event(payload: EventIn, user: dict = Depends(get_current_user)):
     _validate(payload)
     base = await _norm(payload, user)
+    act_date = _date_of_activity({**base, "calendar_date": payload.calendar_date})
+    if payload.activity_type == "Task":
+        base["calendar_date"] = act_date
+        await _ensure_date_writable({"id": base["assigned_to"]}, act_date)
     rec = payload.recurrence
     sa, ea = datetime.fromisoformat(base["start_at"]), datetime.fromisoformat(base["end_at"])
     starts = [sa]
@@ -191,12 +195,25 @@ async def create_event(payload: EventIn, user: dict = Depends(get_current_user))
         series_id = str(uuid.uuid4())
     docs = []
     for st in starts:
-        docs.append({"id": str(uuid.uuid4()), **base, "start_at": st.isoformat(), "end_at": (st + (ea - sa)).isoformat(),
-                     "series_id": series_id, "recurrence": rec.model_dump() if rec else None, "created_by": user["id"],
-                     "created_at": now_iso(), "updated_at": now_iso(), "completed_at": now_iso() if payload.status == "Completed" else None})
+        ev_date = st.astimezone(IST).date().isoformat() if not payload.calendar_date or len(starts) > 1 else act_date
+        docs.append({
+            "id": str(uuid.uuid4()),
+            **base,
+            "calendar_date": ev_date,
+            "start_at": st.isoformat(),
+            "end_at": (st + (ea - sa)).isoformat(),
+            "series_id": series_id,
+            "recurrence": rec.model_dump() if rec else None,
+            "created_by": user["id"],
+            "created_at": now_iso(),
+            "updated_at": now_iso(),
+            "completed_at": now_iso() if payload.status == "Completed" else None,
+        })
     await db.activities.insert_many(docs)
     for d in docs:
         d.pop("_id", None)
+    if payload.activity_type == "Task":
+        await _touch_report_modified(base["assigned_to"], act_date)
     await audit(user, "ACTIVITY_CREATED", "activity", docs[0]["id"], new={"title": base["title"], "type": base["activity_type"], "start_at": docs[0]["start_at"],
                                                                          "occurrences": len(docs), "series_id": series_id})
     return docs[0]
@@ -240,16 +257,35 @@ async def update_task_progress(eid: str, payload: TaskProgressIn, user: dict = D
         raise HTTPException(status_code=404, detail="Activity not found")
     if not can_edit(user, old) and not full_view(user):
         raise HTTPException(status_code=403, detail="Not authorized to edit this")
-    up = {"updated_at": now_iso()}
+    act_date = _date_of_activity(old)
+    owner_uid = old.get("assigned_to") or user["id"]
+    if old.get("activity_type") == "Task" or old.get("metric_target") is not None:
+        await _ensure_date_writable({"id": owner_uid}, act_date)
+
+    ts = now_iso()
+    up = {"updated_at": ts}
     if payload.status:
         up["status"] = payload.status
-        if payload.status == "Completed" and old.get("status") != "Completed":
-            up["completed_at"] = now_iso()
+        if payload.status == "Completed":
+            up["completed_at"] = old.get("completed_at") or ts
+        else:
+            up["completed_at"] = None
     if payload.metric_current is not None:
         up["metric_current"] = payload.metric_current
     if payload.metric_target is not None:
         up["metric_target"] = payload.metric_target
     await db.activities.update_one({"id": eid}, {"$set": up})
+    if old.get("activity_type") == "Task" or old.get("metric_target") is not None:
+        await _touch_report_modified(owner_uid, act_date)
+    await audit(
+        user,
+        "DAILY_TASK_PROGRESS_UPDATED",
+        "activity",
+        eid,
+        details={"date": act_date, "title": old.get("title")},
+        previous={"status": old.get("status"), "metric_current": old.get("metric_current")},
+        new={k: up[k] for k in up if k != "updated_at"},
+    )
     return await db.activities.find_one({"id": eid}, {"_id": 0})
 
 
@@ -269,7 +305,186 @@ async def delete_event(eid: str, scope: str = "this", user: dict = Depends(requi
     return {"ok": True, "deleted": 1}
 
 
-# ──────────────── DAILY TASK PROGRESS SUBMISSION (SRD) ────────────────
+# ──────────────── DATE-WISE 11:00 PM IST DAILY REPORTING & APPROVAL ENGINE ────────────────
+def _now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def _date_deadline_ist(date_str: str) -> datetime:
+    return datetime.combine(date.fromisoformat(date_str[:10]), time(23, 0, 0), IST)
+
+
+def _date_of_activity(doc: dict) -> str:
+    cd = (doc.get("calendar_date") or "").strip()[:10]
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", cd):
+        return cd
+    sa = doc.get("start_at") or ""
+    if sa:
+        try:
+            return datetime.fromisoformat(sa).astimezone(IST).date().isoformat()
+        except ValueError:
+            pass
+    return _now_ist().date().isoformat()
+
+
+async def _append_report_audit(user_id: str, activity_date: str, event: dict, updates: Optional[dict] = None) -> None:
+    ts = now_iso()
+    existing = await db.daily_calendar_reports.find_one(
+        {"user_id": user_id, "activity_date": activity_date},
+        {"_id": 0},
+    )
+    if existing:
+        set_fields = {"updated_at": ts, **(updates or {})}
+        await db.daily_calendar_reports.update_one(
+            {"user_id": user_id, "activity_date": activity_date},
+            {"$set": set_fields, "$push": {"audit_trail": {**event, "at": ts}}},
+        )
+    else:
+        doc = {
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "activity_date": activity_date,
+            "status": "Draft",
+            "deadline_ist": _date_deadline_ist(activity_date).isoformat(),
+            "created_at": ts,
+            "last_modified_at": ts,
+            "updated_at": ts,
+            **(updates or {}),
+            "audit_trail": [{**event, "at": ts}],
+        }
+        await db.daily_calendar_reports.insert_one(doc)
+
+
+async def _touch_report_modified(user_id: str, activity_date: str) -> None:
+    ts = now_iso()
+    existing = await db.daily_calendar_reports.find_one(
+        {"user_id": user_id, "activity_date": activity_date},
+        {"_id": 0},
+    )
+    if existing:
+        await db.daily_calendar_reports.update_one(
+            {"user_id": user_id, "activity_date": activity_date},
+            {"$set": {"last_modified_at": ts, "updated_at": ts}},
+        )
+    else:
+        await db.daily_calendar_reports.insert_one({
+            "id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "activity_date": activity_date,
+            "status": "Draft",
+            "deadline_ist": _date_deadline_ist(activity_date).isoformat(),
+            "created_at": ts,
+            "last_modified_at": ts,
+            "updated_at": ts,
+            "audit_trail": [{"action": "REPORT_CREATED", "at": ts}],
+        })
+
+
+async def _get_date_report_state(user_id: str, activity_date: str, now_ist: Optional[datetime] = None) -> dict:
+    cur_ist = now_ist or _now_ist()
+    deadline_dt = _date_deadline_ist(activity_date)
+    report = await db.daily_calendar_reports.find_one(
+        {"user_id": user_id, "activity_date": activity_date},
+        {"_id": 0},
+    )
+    subs = [
+        s async for s in db.daily_task_submissions.find(
+            {"user_id": user_id, "date": activity_date},
+            {"_id": 0},
+        ).sort("submitted_at", -1)
+    ]
+    latest_sub = subs[0] if subs else None
+    reqs = [
+        r async for r in db.calendar_late_approvals.find(
+            {"user_id": user_id, "activity_date": activity_date},
+            {"_id": 0},
+        ).sort("requested_at", -1)
+    ]
+    latest_req = reqs[0] if reqs else None
+
+    if (report and report.get("status") == "Late Submitted") or (latest_req and latest_req.get("status") == "CONSUMED"):
+        status = "Late Submitted"
+        editable = False
+        can_submit = False
+        can_req = False
+    elif report and report.get("status") == "Submitted":
+        status = "Submitted"
+        editable = False
+        can_submit = False
+        can_req = False
+    elif latest_sub and not (report and report.get("status") == "Approved"):
+        status = "Submitted"
+        editable = False
+        can_submit = False
+        can_req = False
+    elif latest_req and latest_req.get("status") == "APPROVED":
+        status = "Approved"
+        editable = True
+        can_submit = True
+        can_req = False
+    elif report and report.get("status") == "Approved":
+        status = "Approved"
+        editable = True
+        can_submit = True
+        can_req = False
+    elif cur_ist < deadline_dt:
+        status = "Draft"
+        editable = True
+        can_submit = True
+        can_req = False
+    elif latest_req and latest_req.get("status") == "PENDING":
+        status = "Approval Requested"
+        editable = False
+        can_submit = False
+        can_req = False
+    elif latest_req and latest_req.get("status") == "REJECTED":
+        status = "Rejected"
+        editable = False
+        can_submit = False
+        can_req = True
+    else:
+        status = "Deadline Missed"
+        editable = False
+        can_submit = False
+        can_req = True
+
+    return {
+        "activity_date": activity_date,
+        "status": status,
+        "deadline_ist": deadline_dt.isoformat(),
+        "editable": editable,
+        "can_submit": can_submit,
+        "can_request_approval": can_req,
+        "submitted_at": (report or {}).get("submitted_at") or (latest_sub or {}).get("submitted_at"),
+        "late_submitted_at": (report or {}).get("late_submitted_at"),
+        "deadline_missed_at": (report or {}).get("deadline_missed_at"),
+        "approval_request": latest_req,
+        "approval_history": reqs,
+    }
+
+
+async def _ensure_date_writable(user: dict, activity_date: str) -> dict:
+    state = await _get_date_report_state(user["id"], activity_date)
+    if not state["editable"]:
+        st = state["status"]
+        if st in ("Submitted", "Late Submitted"):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Daily report for {activity_date} is {st} and locked. Request an authorised approver to reopen if changes are needed.",
+            )
+        if st == "Approval Requested":
+            raise HTTPException(
+                status_code=403,
+                detail=f"Reporting deadline missed for {activity_date}. Late approval request is pending decision from Manoj Mohan or Kiran Kulkarni.",
+            )
+        raise HTTPException(
+            status_code=403,
+            detail=f"Reporting deadline (11:00 PM IST) passed for {activity_date} ({st}). Request approval from Manoj Mohan or Kiran Kulkarni to unlock.",
+        )
+    return state
+
+
+# ──────────────── DAILY TASK PROGRESS SUBMISSION (SRD + 11 PM IST PRD) ────────────────
 class TaskSubmitItemIn(BaseModel):
     task_id: str
     description: str = Field(min_length=1, max_length=300)
@@ -299,7 +514,14 @@ async def list_task_submissions(
             {"_id": 0},
         ).sort("submitted_at", -1)
     ]
-    return {"date": date, "user_id": uid, "latest": history[0] if history else None, "history": history}
+    report_state = await _get_date_report_state(uid, date)
+    return {
+        "date": date,
+        "user_id": uid,
+        "latest": history[0] if history else None,
+        "history": history,
+        "report_state": report_state,
+    }
 
 
 @router.get("/calendar/tasks/submissions/review")
@@ -327,7 +549,6 @@ def _parse_task_deadline_ist(
 ) -> Optional[datetime]:
     """Parse a task's due date/time into an IST-aware datetime."""
     tf = (timeframe or "").strip()
-    # Try "YYYY-MM-DD HH:MM" / "YYYY-MM-DDTHH:MM" / "YYYY-MM-DD h:mm am/pm"
     m_full = re.match(r"^(\d{4}-\d{2}-\d{2})[\sT]+(\d{1,2}:\d{2})(?::(\d{2}))?\s*(am|pm)?", tf, re.I)
     if m_full:
         d_str, hm, sec_s, ampm = m_full.groups()
@@ -390,28 +611,21 @@ async def _approver_and_superadmin_users() -> list[dict]:
     ]
     out = []
     for u in users:
-        roles = set(u.get("role_codes") or [])
-        perms = set(u.get("permissions") or [])
-        if (
-            u.get("is_super_admin")
-            or "HEAD_OF_DEPARTMENT" in roles
-            or "CALENDAR_MISSED_APPROVE" in perms
-            or "HOD_VIEW" in perms
-        ):
+        if can_approve_missed_calendar(u):
             out.append(u)
     return out
 
 
-async def _notify_missed_task(emp_user: dict, task_id: str, title: str, activity_date: str, timeframe: str) -> None:
-    """Notify employee, Superadmin, and Manoj Mohan when a Calendar task deadline passes unsubmitted."""
+async def _notify_missed_date(emp_user: dict, activity_date: str, title_summary: str) -> None:
+    """Notify employee, Manoj Mohan, and Kiran Kulkarni (Super Admin) when a reporting date misses 11:00 PM IST."""
     emp_id = emp_user["id"]
     emp_name = emp_user.get("name") or "Employee"
     await _create_cal_notif(
         emp_id,
         "CALENDAR_MISSED",
-        f"Missed Calendar task deadline ({timeframe}): {title}",
+        f"Reporting deadline missed (11:00 PM IST) for {activity_date}: {title_summary}",
         f"/app/calendar?date={activity_date}",
-        f"cal-missed:{task_id}:{emp_id}",
+        f"cal-missed-date:{activity_date}:{emp_id}",
     )
     for mgr in await _approver_and_superadmin_users():
         if mgr["id"] == emp_id:
@@ -419,39 +633,16 @@ async def _notify_missed_task(emp_user: dict, task_id: str, title: str, activity
         await _create_cal_notif(
             mgr["id"],
             "CALENDAR_MISSED",
-            f"Missed Calendar submission by {emp_name} ({activity_date}): {title}",
+            f"Missed daily report by {emp_name} ({activity_date}): {title_summary}",
             f"/app/calendar?date={activity_date}&tab=approvals",
-            f"cal-missed:{task_id}:{mgr['id']}",
+            f"cal-missed-date:{activity_date}:{emp_id}:{mgr['id']}",
         )
-
-
-async def _was_task_submitted_on_time(user_id: str, task_id: str, activity_date: str, due_dt: datetime) -> bool:
-    subs = [
-        s async for s in db.daily_task_submissions.find(
-            {"user_id": user_id, "date": activity_date},
-            {"_id": 0},
-        )
-    ]
-    for s in subs:
-        if any(t.get("task_id") == task_id for t in s.get("tasks") or []):
-            sub_at = s.get("submitted_at")
-            if sub_at:
-                try:
-                    if datetime.fromisoformat(sub_at).astimezone(IST) <= due_dt:
-                        return True
-                except ValueError:
-                    pass
-    consumed = await db.calendar_late_approvals.find_one(
-        {"user_id": user_id, "task_id": task_id, "status": "CONSUMED"},
-        {"_id": 0},
-    )
-    return bool(consumed)
 
 
 async def detect_missed_calendar_activities(user_id: Optional[str] = None) -> list[dict]:
-    """Identify required Calendar tasks whose timeframe deadline passed without timely submission."""
-    now_ist = datetime.now(IST)
-    flt: dict = {"activity_type": "Task", "is_deleted": {"$ne": True}, "status": {"$ne": "Completed"}}
+    """Identify unsubmitted reporting dates past 11:00 PM IST and emit notifications once."""
+    now_ist = _now_ist()
+    flt: dict = {"activity_type": "Task", "is_deleted": {"$ne": True}}
     if user_id:
         flt["assigned_to"] = user_id
 
@@ -459,31 +650,47 @@ async def detect_missed_calendar_activities(user_id: Optional[str] = None) -> li
     users_map = {
         u["id"]: u async for u in db.users.find({"is_active": True}, {"_id": 0, "password_hash": 0})
     }
-    missed: list[dict] = []
+
+    grouped: dict[tuple[str, str], list[dict]] = {}
     for t in tasks:
         uid = t.get("assigned_to")
         emp = users_map.get(uid)
         if not emp or emp.get("is_test") or emp.get("is_duplicate"):
             continue
-        act_date = (t.get("calendar_date") or (t.get("start_at") or "")[:10])
+        act_date = _date_of_activity(t)
         if not act_date:
             continue
-        due_dt = _parse_task_deadline_ist(t.get("timeframe"), t.get("due_date"), t.get("due_time"), act_date, t.get("start_at"))
-        if not due_dt or due_dt >= now_ist:
+        grouped.setdefault((uid, act_date), []).append(t)
+
+    missed_dates: list[dict] = []
+    for (uid, act_date), day_tasks in grouped.items():
+        emp = users_map[uid]
+        deadline_dt = _date_deadline_ist(act_date)
+        if now_ist < deadline_dt:
             continue
-        if await _was_task_submitted_on_time(uid, t["id"], act_date, due_dt):
+        state = await _get_date_report_state(uid, act_date, now_ist=now_ist)
+        if state["status"] in ("Submitted", "Late Submitted", "Approved"):
             continue
-        tf_label = (t.get("timeframe") or "").strip() or due_dt.strftime("%Y-%m-%d %H:%M")
-        await _notify_missed_task(emp, t["id"], t.get("title") or "Task", act_date, tf_label)
-        missed.append({
-            "task_id": t["id"],
-            "user_id": uid,
-            "title": t.get("title"),
-            "activity_date": act_date,
-            "timeframe": tf_label,
-            "deadline_ist": due_dt.isoformat(),
-        })
-    return missed
+        if not state.get("deadline_missed_at"):
+            await _append_report_audit(
+                uid,
+                act_date,
+                {"action": "DEADLINE_MISSED", "by": "system", "deadline_ist": deadline_dt.isoformat()},
+                updates={"status": state["status"], "deadline_missed_at": now_iso(), "locked": True},
+            )
+        summary = day_tasks[0].get("title") or f"{len(day_tasks)} task(s)"
+        await _notify_missed_date(emp, act_date, summary)
+        for t in day_tasks:
+            if t.get("status") != "Completed":
+                missed_dates.append({
+                    "task_id": t["id"],
+                    "user_id": uid,
+                    "title": t.get("title"),
+                    "activity_date": act_date,
+                    "timeframe": f"{act_date} 23:00",
+                    "deadline_ist": deadline_dt.isoformat(),
+                })
+    return missed_dates
 
 
 @router.post("/calendar/tasks/submit")
@@ -498,39 +705,25 @@ async def submit_daily_task_progress(
             detail="Add at least one valid task with a defined timeframe before submitting daily progress.",
         )
 
-    now_ist = datetime.now(IST)
-    approved_to_consume: list[str] = []
-    for t in valid_tasks:
-        due_dt = _parse_task_deadline_ist(t.timeframe, None, None, payload.date)
-        if due_dt and due_dt < now_ist:
-            if await _was_task_submitted_on_time(user["id"], t.task_id, payload.date, due_dt):
-                continue
-            appr = await db.calendar_late_approvals.find_one(
-                {"user_id": user["id"], "task_id": t.task_id, "status": "APPROVED"},
-                {"_id": 0},
-            )
-            if not appr:
-                await _notify_missed_task(user, t.task_id, t.description, payload.date, (t.timeframe or "").strip())
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"Submission deadline ({t.timeframe}) passed for '{t.description}'. Raise a late-submission approval request to unlock.",
-                )
-            approved_to_consume.append(appr["id"])
+    state = await _ensure_date_writable(user, payload.date)
+    now_ist = _now_ist()
+    deadline_dt = _date_deadline_ist(payload.date)
+    is_late_approved = state["status"] == "Approved" or now_ist >= deadline_dt
 
     total_tasks = len(valid_tasks)
     completed_tasks = sum(1 for t in valid_tasks if t.completed)
     uncleared_tasks = total_tasks - completed_tasks
     completion_pct = round((completed_tasks / total_tasks) * 100.0, 2)
     submitted_at = now_iso()
+    final_status = "Late Submitted" if is_late_approved else "Submitted"
 
-    # Persist checkbox completion states back on matching owned calendar activities (KPI actuals remain untouched)
+    # Persist checkbox completion states back on matching calendar tasks
     for t in valid_tasks:
         existing = await db.activities.find_one({"id": t.task_id}, {"_id": 0})
-        if existing and can_edit(user, existing):
+        if existing and (can_edit(user, existing) or full_view(user)):
             next_status = "Completed" if t.completed else "Planned"
             upd = {"status": next_status, "updated_at": submitted_at}
-            if next_status == "Completed" and existing.get("status") != "Completed":
-                upd["completed_at"] = submitted_at
+            upd["completed_at"] = (existing.get("completed_at") or submitted_at) if next_status == "Completed" else None
             await db.activities.update_one({"id": t.task_id}, {"$set": upd})
 
     doc = {
@@ -538,6 +731,7 @@ async def submit_daily_task_progress(
         "user_id": user["id"],
         "user_name": user["name"],
         "date": payload.date,
+        "submission_status": final_status,
         "total_tasks": total_tasks,
         "completed_tasks": completed_tasks,
         "uncleared_tasks": uncleared_tasks,
@@ -558,24 +752,51 @@ async def submit_daily_task_progress(
     await db.daily_task_submissions.insert_one(doc)
     doc.pop("_id", None)
 
-    for aid in approved_to_consume:
-        await db.calendar_late_approvals.update_one(
-            {"id": aid},
-            {"$set": {"status": "CONSUMED", "consumed_at": submitted_at, "submission_id": doc["id"]}},
-        )
+    consumed_ids: list[str] = []
+    if is_late_approved:
+        async for req in db.calendar_late_approvals.find(
+            {"user_id": user["id"], "activity_date": payload.date, "status": "APPROVED"},
+            {"_id": 0},
+        ):
+            consumed_ids.append(req["id"])
+            await db.calendar_late_approvals.update_one(
+                {"id": req["id"]},
+                {"$set": {"status": "CONSUMED", "consumed_at": submitted_at, "submission_id": doc["id"]}},
+            )
+
+    report_updates = {
+        "status": final_status,
+        "locked": True,
+        "submitted_at": state.get("submitted_at") or submitted_at,
+        "last_modified_at": submitted_at,
+        **({"late_submitted_at": submitted_at, "temporary_unlock_expired_at": submitted_at} if is_late_approved else {}),
+    }
+    await _append_report_audit(
+        user["id"],
+        payload.date,
+        {
+            "action": "LATE_REPORT_SUBMITTED" if is_late_approved else "REPORT_SUBMITTED",
+            "by_id": user["id"],
+            "by_name": user["name"],
+            "completion_pct": completion_pct,
+            "consumed_approval_ids": consumed_ids,
+        },
+        updates=report_updates,
+    )
 
     await audit(
         user,
-        "DAILY_TASK_PROGRESS_SUBMITTED",
+        "CALENDAR_LATE_REPORT_SUBMITTED" if is_late_approved else "DAILY_TASK_PROGRESS_SUBMITTED",
         "daily_task_submission",
         doc["id"],
         details={
             "date": payload.date,
+            "status": final_status,
             "total_tasks": total_tasks,
             "completed_tasks": completed_tasks,
             "uncleared_tasks": uncleared_tasks,
             "completion_pct": completion_pct,
-            "late_approval_ids": approved_to_consume,
+            "late_approval_ids": consumed_ids,
         },
     )
 
@@ -585,14 +806,15 @@ async def submit_daily_task_progress(
             {"_id": 0},
         ).sort("submitted_at", -1)
     ]
-    return {"latest": doc, "history": history}
+    report_state = await _get_date_report_state(user["id"], payload.date, now_ist=now_ist)
+    return {"latest": doc, "history": history, "report_state": report_state}
 
 
-# ──────────────── MISSED SUBMISSION APPROVAL WORKFLOW (PRD 3.6) ────────────────
+# ──────────────── MISSED SUBMISSION APPROVAL WORKFLOW (PRD 2 Dec 2026) ────────────────
 class LateApprovalRequestIn(BaseModel):
-    task_id: str
     activity_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
-    activity_details: str = Field(min_length=2, max_length=400)
+    task_id: Optional[str] = None
+    activity_details: str = Field(default="", max_length=400)
     timeframe: str = ""
     reason: str = Field(min_length=3, max_length=500)
 
@@ -602,22 +824,31 @@ class LateApprovalDecisionIn(BaseModel):
     comments: str = Field(min_length=2, max_length=500)
 
 
+class ReopenReportIn(BaseModel):
+    comments: str = Field(min_length=2, max_length=500)
+
+
 @router.get("/calendar/missed-status")
 async def calendar_missed_status(
     date: str,
+    user_id: Optional[str] = None,
     user: dict = Depends(get_current_user),
 ):
+    uid = user_id or user["id"]
+    if uid != user["id"] and not full_view(user):
+        raise HTTPException(status_code=403, detail="Not authorised")
     missed = [
-        m for m in await detect_missed_calendar_activities(user_id=user["id"])
+        m for m in await detect_missed_calendar_activities(user_id=uid)
         if m["activity_date"] == date
     ]
-    approvals = [
-        a async for a in db.calendar_late_approvals.find(
-            {"user_id": user["id"], "activity_date": date},
-            {"_id": 0},
-        ).sort("requested_at", -1)
-    ]
-    return {"date": date, "missed_tasks": missed, "approvals": approvals}
+    report_state = await _get_date_report_state(uid, date)
+    return {
+        "date": date,
+        "user_id": uid,
+        "report_state": report_state,
+        "missed_tasks": missed,
+        "approvals": report_state["approval_history"],
+    }
 
 
 @router.get("/calendar/missed-approvals")
@@ -643,38 +874,61 @@ async def request_missed_approval(
     payload: LateApprovalRequestIn,
     user: dict = Depends(get_current_user),
 ):
+    now_ist = _now_ist()
+    state = await _get_date_report_state(user["id"], payload.activity_date, now_ist=now_ist)
+    if state["status"] == "Draft":
+        raise HTTPException(status_code=400, detail="Reporting deadline (11:00 PM IST) has not passed yet for this date.")
+    if state["status"] in ("Submitted", "Late Submitted", "Approved"):
+        raise HTTPException(status_code=400, detail=f"Cannot request late approval when date status is '{state['status']}'.")
+
     existing_pending = await db.calendar_late_approvals.find_one(
-        {"user_id": user["id"], "task_id": payload.task_id, "status": "PENDING"},
+        {"user_id": user["id"], "activity_date": payload.activity_date, "status": "PENDING"},
         {"_id": 0},
     )
     if existing_pending:
-        raise HTTPException(status_code=400, detail="A pending late-submission request already exists for this activity.")
+        raise HTTPException(status_code=400, detail=f"A pending late-submission request already exists for {payload.activity_date}.")
 
+    clean_details = (payload.activity_details or "").strip() or f"Daily activity report for {payload.activity_date}"
     req_doc = {
         "id": str(uuid.uuid4()),
         "user_id": user["id"],
         "employee_name": user["name"],
+        "employee_department": user.get("department") or "Sales & Marketing",
         "task_id": payload.task_id,
         "activity_date": payload.activity_date,
-        "activity_details": payload.activity_details.strip(),
-        "timeframe": payload.timeframe.strip(),
+        "activity_details": clean_details,
+        "timeframe": (payload.timeframe or f"{payload.activity_date} 23:00").strip(),
         "reason": payload.reason.strip(),
         "requested_at": now_iso(),
         "status": "PENDING",
         "approver_id": None,
         "approver_name": None,
+        "approver_role": None,
         "approver_comments": "",
         "reviewed_at": None,
     }
     await db.calendar_late_approvals.insert_one(req_doc)
     req_doc.pop("_id", None)
 
+    await _append_report_audit(
+        user["id"],
+        payload.activity_date,
+        {
+            "action": "APPROVAL_REQUESTED",
+            "by_id": user["id"],
+            "by_name": user["name"],
+            "request_id": req_doc["id"],
+            "reason": req_doc["reason"],
+        },
+        updates={"status": "Approval Requested", "last_request_id": req_doc["id"], "locked": True},
+    )
+
     for mgr in await _approver_and_superadmin_users():
-        if can_approve_missed_calendar(mgr) and mgr["id"] != user["id"]:
+        if mgr["id"] != user["id"]:
             await _create_cal_notif(
                 mgr["id"],
                 "CALENDAR_LATE_REQUEST",
-                f"Late submission request from {user['name']} ({payload.activity_date}): {payload.activity_details.strip()}",
+                f"Late submission request from {user['name']} ({payload.activity_date}): {req_doc['reason']}",
                 f"/app/calendar?date={payload.activity_date}&tab=approvals",
                 f"cal-req:{req_doc['id']}:{mgr['id']}",
             )
@@ -685,8 +939,8 @@ async def request_missed_approval(
         "calendar_late_approval",
         req_doc["id"],
         details={
-            "task_id": payload.task_id,
             "activity_date": payload.activity_date,
+            "task_id": payload.task_id,
             "reason": req_doc["reason"],
         },
     )
@@ -702,30 +956,67 @@ async def decide_missed_approval(
     req = await db.calendar_late_approvals.find_one({"id": req_id}, {"_id": 0})
     if not req:
         raise HTTPException(status_code=404, detail="Late-submission request not found")
+    if req.get("user_id") == user["id"]:
+        raise HTTPException(status_code=403, detail="Employees cannot approve or reject their own late-submission requests.")
     if req.get("status") != "PENDING":
         raise HTTPException(status_code=400, detail=f"Request is already {req.get('status')}")
-    if not payload.comments.strip():
+    if len(payload.comments.strip()) < 2:
         raise HTTPException(status_code=400, detail="Approver comments are mandatory.")
 
     reviewed_at = now_iso()
-    await db.calendar_late_approvals.update_one(
-        {"id": req_id},
+    approver_role = ", ".join(user.get("role_codes") or []) or ("SYSTEM_ADMINISTRATOR" if user.get("is_super_admin") else "")
+    comments = payload.comments.strip()
+    res = await db.calendar_late_approvals.update_one(
+        {"id": req_id, "status": "PENDING"},
         {"$set": {
             "status": payload.decision,
             "approver_id": user["id"],
             "approver_name": user["name"],
-            "approver_comments": payload.comments.strip(),
+            "approver_role": approver_role,
+            "approver_comments": comments,
             "reviewed_at": reviewed_at,
         }},
     )
+    if getattr(res, "modified_count", 1) == 0:
+        raise HTTPException(status_code=400, detail="Request has already been decided")
+
     updated = await db.calendar_late_approvals.find_one({"id": req_id}, {"_id": 0})
 
+    if payload.decision == "APPROVED":
+        await _append_report_audit(
+            req["user_id"],
+            req["activity_date"],
+            {
+                "action": "LATE_ACCESS_GRANTED",
+                "by_id": user["id"],
+                "by_name": user["name"],
+                "by_role": approver_role,
+                "comments": comments,
+                "request_id": req_id,
+            },
+            updates={"status": "Approved", "temporary_unlock_granted_at": reviewed_at, "temporary_unlock_by": user["name"], "locked": False},
+        )
+    else:
+        await _append_report_audit(
+            req["user_id"],
+            req["activity_date"],
+            {
+                "action": "LATE_ACCESS_REJECTED",
+                "by_id": user["id"],
+                "by_name": user["name"],
+                "by_role": approver_role,
+                "comments": comments,
+                "request_id": req_id,
+            },
+            updates={"status": "Rejected", "locked": True},
+        )
+
     action_label = "CALENDAR_LATE_SUBMISSION_APPROVED" if payload.decision == "APPROVED" else "CALENDAR_LATE_SUBMISSION_REJECTED"
-    status_word = "approved (unlocked)" if payload.decision == "APPROVED" else "rejected (locked)"
+    status_word = "approved (date unlocked)" if payload.decision == "APPROVED" else "rejected (date remains locked)"
     await _create_cal_notif(
         req["user_id"],
         f"CALENDAR_LATE_{payload.decision}",
-        f"Late submission {status_word} by {user['name']} for {req['activity_date']}: {req.get('activity_details')}",
+        f"Late submission {status_word} by {user['name']} for {req['activity_date']}: {comments}",
         f"/app/calendar?date={req['activity_date']}",
         f"cal-dec:{req_id}:{payload.decision}",
     )
@@ -736,11 +1027,54 @@ async def decide_missed_approval(
         req_id,
         details={
             "employee": req.get("employee_name"),
-            "task_id": req.get("task_id"),
             "activity_date": req.get("activity_date"),
-            "comments": payload.comments.strip(),
+            "approver_role": approver_role,
+            "comments": comments,
         },
         previous={"status": "PENDING"},
-        new={"status": payload.decision, "comments": payload.comments.strip()},
+        new={"status": payload.decision, "comments": comments},
     )
     return updated
+
+
+@router.post("/calendar/reports/{emp_id}/{activity_date}/reopen")
+async def reopen_submitted_report(
+    emp_id: str,
+    activity_date: str,
+    payload: ReopenReportIn,
+    user: dict = Depends(require_missed_calendar_approver()),
+):
+    if emp_id == user["id"]:
+        raise HTTPException(status_code=403, detail="Employees cannot reopen their own submitted report.")
+    state = await _get_date_report_state(emp_id, activity_date)
+    if state["status"] not in ("Submitted", "Late Submitted"):
+        raise HTTPException(status_code=400, detail=f"Only Submitted or Late Submitted reports can be reopened (currently {state['status']}).")
+    ts = now_iso()
+    comments = payload.comments.strip()
+    approver_role = ", ".join(user.get("role_codes") or []) or "SYSTEM_ADMINISTRATOR"
+    # Expire consumed status / mark report temporarily Approved for re-submission
+    await _append_report_audit(
+        emp_id,
+        activity_date,
+        {"action": "REPORT_REOPENED", "by_id": user["id"], "by_name": user["name"], "by_role": approver_role, "comments": comments},
+        updates={"status": "Approved", "locked": False, "temporary_unlock_granted_at": ts, "temporary_unlock_by": user["name"]},
+    )
+    await db.calendar_late_approvals.insert_one({
+        "id": str(uuid.uuid4()),
+        "user_id": emp_id,
+        "employee_name": (await db.users.find_one({"id": emp_id}, {"name": 1}) or {}).get("name", "Employee"),
+        "employee_department": (await db.users.find_one({"id": emp_id}, {"department": 1}) or {}).get("department", "Sales & Marketing"),
+        "activity_date": activity_date,
+        "activity_details": f"Authorised reopening for {activity_date}",
+        "timeframe": f"{activity_date} 23:00",
+        "reason": f"Reopened by {user['name']}: {comments}",
+        "requested_at": ts,
+        "status": "APPROVED",
+        "approver_id": user["id"],
+        "approver_name": user["name"],
+        "approver_role": approver_role,
+        "approver_comments": comments,
+        "reviewed_at": ts,
+    })
+    await audit(user, "CALENDAR_REPORT_REOPENED", "daily_calendar_report", f"{emp_id}:{activity_date}", details={"comments": comments})
+    return await _get_date_report_state(emp_id, activity_date)
