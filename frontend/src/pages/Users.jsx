@@ -15,7 +15,7 @@ const DEFAULT_FORM = {
 };
 
 export default function Users() {
-  const { user } = useAuth();
+  const { user, refresh } = useAuth();
   const canAdmin = hasPerm(user, "USER_ONBOARDING_ADMIN");
   const [users, setUsers] = useState([]);
   const [roles, setRoles] = useState([]);
@@ -50,7 +50,15 @@ export default function Users() {
     setShowForm(true);
   };
 
-  const toggleRole = (code) => setForm((f) => ({ ...f, role_codes: f.role_codes.includes(code) ? f.role_codes.filter((x) => x !== code) : [...f.role_codes, code] }));
+  const toggleRole = (code) => {
+    if (editing?.is_super_admin && code === "SYSTEM_ADMINISTRATOR") return;
+    setForm((f) => ({
+      ...f,
+      role_codes: f.role_codes.includes(code)
+        ? f.role_codes.filter((x) => x !== code)
+        : [...f.role_codes, code],
+    }));
+  };
   const togglePerm = (code) => setForm((f) => ({ ...f, extra_permissions: f.extra_permissions.includes(code) ? f.extra_permissions.filter((x) => x !== code) : [...f.extra_permissions, code] }));
 
   const save = async (e) => {
@@ -60,8 +68,10 @@ export default function Users() {
     try {
       let newInvite = "";
       if (editing) {
+        const wasSelf = editing.id === user?.id;
         await api.patch(`/users/${editing.id}`, form);
         toast.success("User successfully updated");
+        if (wasSelf) await refresh();
       } else {
         const r = await api.post("/users", form);
         newInvite = r.data?.invite_link || "";
@@ -233,15 +243,18 @@ export default function Users() {
             <div className="mt-6">
               <div className="fe-kpi-label mb-2">Assigned Roles</div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2" data-testid="roles-chooser">
-                {roles.map((r) => (
-                  <label key={r.id} className={`flex items-start gap-2 p-3 rounded-md border cursor-pointer ${form.role_codes.includes(r.code) ? "border-[#264494] bg-[#DCE4F7]" : "border-slate-200 bg-white"}`}>
-                    <input type="checkbox" checked={form.role_codes.includes(r.code)} onChange={() => toggleRole(r.code)} />
+                {roles.map((r) => {
+                  const lockedSysAdmin = Boolean(editing?.is_super_admin && r.code === "SYSTEM_ADMINISTRATOR");
+                  return (
+                  <label key={r.id} className={`flex items-start gap-2 p-3 rounded-md border ${lockedSysAdmin ? "cursor-not-allowed opacity-85" : "cursor-pointer"} ${form.role_codes.includes(r.code) ? "border-[#264494] bg-[#DCE4F7]" : "border-slate-200 bg-white"}`}>
+                    <input type="checkbox" disabled={lockedSysAdmin} checked={form.role_codes.includes(r.code)} onChange={() => toggleRole(r.code)} />
                     <div>
                       <div className="text-sm font-semibold text-slate-800">{r.name}</div>
                       <div className="text-xs text-slate-500">{r.description}</div>
                     </div>
                   </label>
-                ))}
+                  );
+                })}
               </div>
             </div>
 

@@ -399,11 +399,11 @@ async def run_tests():
         exec_stage = [s for s in cc["projects_in_hand"]["stages"] if s["stage"] == "Execution"][0]
         assert exec_stage["count"] == 1 and exec_stage["contract_value_inr"] == 1200000.0
 
-        # 6. Monthly KPI Role Templates (Sales, Operations, EA/BA, Creative) per PRD v1.0
+        # 6. Monthly KPI Role Templates (Sales, Operations, Operations+Sales, EA/BA, Creative) per PRD v1.0
         rt = await client.get("/api/monthly-kpis/templates", headers=H(tok["kriti"]))
         assert rt.status_code == 200
         tpl_codes = {t["code"] for t in rt.json()}
-        assert tpl_codes == {"SALES", "OPERATIONS", "EA_BA", "CREATIVE"}
+        assert {"SALES", "OPERATIONS", "OPERATIONS_SALES", "EA_BA", "CREATIVE"} <= tpl_codes
 
         # Check Kiran -> OPERATIONS (5 regular + 4 optional), Vijay -> EA_BA (7 functional + 7 sales + 5 optional), Satvinder -> CREATIVE (7 creative + 7 sales + 7 optional)
         rkiran = await client.get("/api/monthly-kpis?month=2026-11&user_id=u-kiran", headers=H(tok["kiran"]))
@@ -921,6 +921,26 @@ async def run_tests():
         assert (await client.get("/api/campaigns", headers=H(tok["kriti"]))).json() == []
         assert (await client.get("/api/dashboard/me?fy_code=FY2026-27", headers=H(tok["kriti"]))).status_code == 200
         assert (await client.get("/api/reports/sales-performance?start=2026-04-01&end=2026-12-31", headers=H(tok["manoj"]))).status_code == 200
+
+        # 17. Super Admin (Kiran) can update his own roles/extra permissions/contributor profile -> OPERATIONS_SALES KPIs
+        assert (await client.patch("/api/users/u-kiran", headers=H(tok["manoj"]), json={"designation": "Nope"})).status_code == 403
+        assert (await client.patch("/api/users/u-kiran", headers=H(tok["kiran"]), json={"is_active": False})).status_code == 400
+        rk_self = await client.patch("/api/users/u-kiran", headers=H(tok["kiran"]), json={
+            "role_codes": ["USER_ONBOARDING_ADMIN", "SALES_MARKETING_CONTRIBUTOR", "OPERATIONS_COORDINATOR"],
+            "extra_permissions": ["TARGETS_APPROVE", "CALENDAR_MISSED_APPROVE", "RECORDS_EDIT_ARCHIVE"],
+            "is_sales_contributor": True,
+            "sales_target_eligible": True,
+            "activity_kpi_eligible": True,
+        })
+        assert rk_self.status_code == 200, rk_self.text
+        assert "SYSTEM_ADMINISTRATOR" in rk_self.json()["role_codes"]
+        assert {"USER_ONBOARDING_ADMIN", "SALES_MARKETING_CONTRIBUTOR", "OPERATIONS_COORDINATOR"} <= set(rk_self.json()["role_codes"])
+        assert {"TARGETS_APPROVE", "CALENDAR_MISSED_APPROVE", "RECORDS_EDIT_ARCHIVE"} <= set(rk_self.json()["extra_permissions"])
+        from kpi_catalog import template_code_for_user
+        assert template_code_for_user(rk_self.json()) == "OPERATIONS_SALES"
+        rk_sheet = await client.get("/api/monthly-kpis?month=2026-12&user_id=u-kiran", headers=H(tok["kiran"]))
+        assert rk_sheet.status_code == 200 and rk_sheet.json()["template_code"] == "OPERATIONS_SALES"
+        assert rk_sheet.json()["active_weight_total"] == 100.0
 
     print("ALL_COMMAND_CENTER_AND_MONTHLY_KPI_TESTS_PASSED")
 

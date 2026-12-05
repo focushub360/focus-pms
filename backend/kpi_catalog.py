@@ -257,6 +257,23 @@ MONTHLY_ROLE_TEMPLATES = {
             _tpl_item("OPS_OPT_NEW_PROJ", "New Project Implementation", "New project rollouts completed per plan", "count", 0, 1, "Project-based", "Project plan / milestone tracker", "higher", "Optional", True, False, "MANUAL"),
         ],
     },
+    "OPERATIONS_SALES": {
+        "code": "OPERATIONS_SALES",
+        "label": "Operations + Sales Contributor",
+        "description": "Operations KPIs combined with individual Sales & Business Development KPIs + optional KPIs.",
+        "items": [
+            _tpl_item("OPS_PROJ_COORD", "Project Coordination", "Projects / activities coordinated and milestone follow-ups", "count", 15, 12, "Weekly", "Project tracker / meeting minutes", "higher", "Functional", False, True, "MANUAL"),
+            _tpl_item("OPS_ISSUE_RES", "Issue Resolution", "Issues resolved within agreed timelines", "%", 12, 95, "Weekly", "Issue / risk register", "higher", "Functional", False, True, "MANUAL"),
+            _tpl_item("OPS_CLIENT_MGMT", "Client & Stakeholder Management", "Client meetings, follow-ups and action closure", "count", 12, 15, "Weekly", "Client action tracker", "higher", "Functional", False, True, "MANUAL"),
+            _tpl_item("OPS_REPORT_ACC", "Reporting & Data Accuracy", "Accuracy and timely submission of operational reports", "%", 11, 98, "Monthly", "MIS / report review", "higher", "Functional", False, True, "MANUAL"),
+            _tpl_item("OPS_FOLLOWUP", "Operational Follow-up", "Pending actions followed up and closed", "%", 10, 95, "Weekly", "Action tracker", "higher", "Functional", False, True, "MANUAL"),
+            *_SALES_SHARED_FOR_FUNCTIONAL,
+            _tpl_item("OPS_OPT_PROJ_DELIVERY", "Project Delivery", "Assigned project delivery milestones completed on schedule", "%", 0, 95, "Project-based", "Project tracker", "higher", "Optional", True, False, "MANUAL"),
+            _tpl_item("OPS_OPT_SOP", "SOP Development & Restructuring", "SOP modules authored or restructured", "count", 0, 2, "Project-based", "SOP register", "higher", "Optional", True, False, "MANUAL"),
+            _tpl_item("OPS_OPT_PROC_IMP", "Process Improvement / Implementation", "Operational process improvements rolled out", "count", 0, 2, "Project-based", "Improvement tracker", "higher", "Optional", True, False, "MANUAL"),
+            _tpl_item("OPS_OPT_NEW_PROJ", "New Project Implementation", "New project rollouts completed per plan", "count", 0, 1, "Project-based", "Project plan / milestone tracker", "higher", "Optional", True, False, "MANUAL"),
+        ],
+    },
     "EA_BA": {
         "code": "EA_BA",
         "label": "EA & Business Analyst + Sales (Vijay Devadas)",
@@ -308,23 +325,21 @@ import re
 def template_code_for_user(user: dict) -> str:
     email = (user.get("email") or "").lower()
     name = (user.get("name") or "").lower()
-    if "kiran" in email or "kiran" in name:
-        return "OPERATIONS"
-    if "vijay" in email or "vijay" in name:
+    roles = set(user.get("role_codes") or [])
+    fr = (user.get("functional_responsibility") or "").lower()
+
+    if "vijay" in email or "vijay" in name or "MIS_BUSINESS_ANALYST" in roles:
         return "EA_BA"
-    if "satvinder" in email or "satvinder" in name:
+    if "satvinder" in email or "satvinder" in name or "MARKETING_MANAGER" in roles:
         return "CREATIVE"
 
-    roles = set(user.get("role_codes") or [])
-    if "OPERATIONS_COORDINATOR" in roles:
+    has_sales = "SALES_MARKETING_CONTRIBUTOR" in roles
+    has_ops = "OPERATIONS_COORDINATOR" in roles or "kiran" in email or "kiran" in name or "operation" in fr
+    if has_ops and has_sales:
+        return "OPERATIONS_SALES"
+    if has_ops:
         return "OPERATIONS"
-    if "MIS_BUSINESS_ANALYST" in roles:
-        return "EA_BA"
-    if "MARKETING_MANAGER" in roles:
-        return "CREATIVE"
-    fr = (user.get("functional_responsibility") or "").lower()
-    if "operation" in fr:
-        return "OPERATIONS"
+
     if "mis" in fr or "analysis" in fr or "executive assistant" in fr or re.search(r"\bea\b", fr):
         return "EA_BA"
     if "creative" in fr or "marketing" in fr:

@@ -598,13 +598,16 @@ async def update_user(user_id: str, payload: EmployeeUpdateIn, admin: dict = Dep
     target = await db.users.find_one({"id": user_id})
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
-    if target.get("is_super_admin") and admin["id"] != target["id"]:
+    if target.get("is_super_admin") and (admin["id"] != target["id"] or not admin.get("is_super_admin")):
         raise HTTPException(status_code=403, detail="Cannot modify the Super Administrator")
     updates: dict[str, Any] = {k: v for k, v in payload.model_dump(exclude_unset=True).items() if v is not None}
     if target.get("is_archived") and "is_active" in updates:
         raise HTTPException(status_code=400, detail="This employee is archived; use Restore to reactivate")
-    if target.get("is_super_admin") and ({"role_codes", "extra_permissions", "is_active"} & set(updates)):
-        raise HTTPException(status_code=403, detail="Super Administrator access cannot be changed")
+    if target.get("is_super_admin"):
+        if "is_active" in updates and not updates["is_active"]:
+            raise HTTPException(status_code=400, detail="Super Administrator account cannot be deactivated")
+        if "role_codes" in updates and "SYSTEM_ADMINISTRATOR" not in updates["role_codes"]:
+            updates["role_codes"] = ["SYSTEM_ADMINISTRATOR", *updates["role_codes"]]
     guard_elevation(admin, target, updates.get("role_codes"), updates.get("extra_permissions"),
                     self_fields=set(updates) & {"role_codes", "extra_permissions", "data_visibility", "is_active"})
     if "employee_id" in updates and await db.users.find_one({"employee_id": updates["employee_id"], "id": {"$ne": user_id}, "is_duplicate": {"$ne": True}}):
@@ -633,6 +636,9 @@ async def update_user(user_id: str, payload: EmployeeUpdateIn, admin: dict = Dep
         updates["permissions"] = sorted(set(role_perms) | set(updates["extra_permissions"]))
     updates["updated_at"] = now_iso()
     await db.users.update_one({"id": user_id}, {"$set": updates})
+    if updates.get("is_sales_contributor") and not target.get("is_sales_contributor"):
+        await seed_kpis(db, only_user_id=user_id)
+        await apply_core_defaults(only_user_id=user_id)
     skip = {"updated_at", "permissions", "roles", "status_history"}
     prev = {k: target.get(k) for k in updates if k not in skip and target.get(k) != updates[k]}
     new = {k: updates[k] for k in prev}

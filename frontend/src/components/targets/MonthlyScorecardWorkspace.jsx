@@ -530,7 +530,8 @@ export default function MonthlyScorecardWorkspace({ employees = [] }) {
   const pendingToggleReqs = toggleReqs.filter((r) => r.status === "PENDING");
   const invalidFieldSet = useMemo(() => new Set(validationErrors.map((e) => `${e.kpi_code}:${e.field}`)), [validationErrors]);
 
-  const isOperationsSheet = sheet?.template_code === "OPERATIONS";
+  const isOperationsSheet =
+    sheet?.template_code === "OPERATIONS" || sheet?.template_code === "OPERATIONS_SALES";
 
   // Scorecard shows active KPIs for individual employees; Superadmin/Operations also keeps active/historical optional KPIs
   const scorecardRows = useMemo(() => {
