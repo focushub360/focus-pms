@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { createPortal } from "react-dom";
 import { api, errMsg } from "@/lib/api";
 import { toast } from "sonner";
 
@@ -17,23 +18,49 @@ export default function ConvertLead({ lead, onDone }) {
   };
   return (
     <>
-      <button className="text-xs text-[#264494] hover:underline" onClick={() => setOpen(true)} data-testid={`convert-lead-${lead.id}`}>Convert</button>
-      {open && (
-        <div className="fixed inset-0 bg-slate-900/40 z-50 flex items-center justify-center p-4">
-          <form onSubmit={save} className="bg-white rounded-xl shadow-xl w-full max-w-md p-6 border border-slate-200 text-left" data-testid="convert-lead-dialog">
-            <h3 className="text-lg font-bold text-[#262262]">Convert lead</h3>
-            <p className="text-xs text-slate-500 mt-1">Links to existing account “{lead.company}” or creates it, then creates a Qualified opportunity owned by the lead owner.</p>
-            <label className="fe-kpi-label block mt-4">Opportunity name</label>
-            <input required className="fe-input mt-1" value={f.opportunity_title} onChange={(e) => setF({ ...f, opportunity_title: e.target.value })} data-testid="convert-title" />
-            <div className="grid grid-cols-2 gap-3 mt-3">
-              <div><label className="fe-kpi-label">Value (INR)</label><input type="number" min="0" className="fe-input mt-1" value={f.value_inr} onChange={(e) => setF({ ...f, value_inr: e.target.value })} data-testid="convert-value" /></div>
-              <div><label className="fe-kpi-label">Expected close</label><input type="date" className="fe-input mt-1" value={f.expected_close_date} onChange={(e) => setF({ ...f, expected_close_date: e.target.value })} /></div>
+      <button type="button" className="text-xs text-[#264494] hover:underline cursor-pointer" onClick={() => setOpen(true)} data-testid={`convert-lead-${lead.id}`}>Convert</button>
+      {open && createPortal(
+        <div
+          className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs z-50 flex items-center justify-center p-4 whitespace-normal"
+          onClick={() => setOpen(false)}
+        >
+          <form
+            onSubmit={save}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl shadow-2xl w-full max-w-lg p-6 border border-slate-200 text-left space-y-3"
+            data-testid="convert-lead-dialog"
+          >
+            <div>
+              <h3 className="text-lg font-bold text-[#262262]">Convert lead</h3>
+              <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                Links to existing account “{lead.company}” or creates it, then creates a Qualified opportunity owned by the lead owner.
+              </p>
             </div>
-            <label className="fe-kpi-label block mt-3">Service / product category</label>
-            <input className="fe-input mt-1" value={f.service_category} onChange={(e) => setF({ ...f, service_category: e.target.value })} />
-            <div className="mt-5 flex justify-end gap-2"><button type="button" className="fe-btn-secondary" onClick={() => setOpen(false)}>Cancel</button><button className="fe-btn-primary" data-testid="convert-submit">Convert</button></div>
+            <div>
+              <label className="fe-kpi-label block mb-1">Opportunity name</label>
+              <input required className="fe-input w-full" value={f.opportunity_title} onChange={(e) => setF({ ...f, opportunity_title: e.target.value })} data-testid="convert-title" />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="min-w-0">
+                <label className="fe-kpi-label block mb-1">Value (INR)</label>
+                <input type="number" min="0" className="fe-input w-full" value={f.value_inr} onChange={(e) => setF({ ...f, value_inr: e.target.value })} data-testid="convert-value" />
+              </div>
+              <div className="min-w-0">
+                <label className="fe-kpi-label block mb-1">Expected close</label>
+                <input type="date" className="fe-input w-full" value={f.expected_close_date} onChange={(e) => setF({ ...f, expected_close_date: e.target.value })} />
+              </div>
+            </div>
+            <div>
+              <label className="fe-kpi-label block mb-1">Service / product category</label>
+              <input className="fe-input w-full" value={f.service_category} onChange={(e) => setF({ ...f, service_category: e.target.value })} />
+            </div>
+            <div className="pt-2 flex justify-end gap-2">
+              <button type="button" className="fe-btn-secondary" onClick={() => setOpen(false)}>Cancel</button>
+              <button type="submit" className="fe-btn-primary" data-testid="convert-submit">Convert</button>
+            </div>
           </form>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );
