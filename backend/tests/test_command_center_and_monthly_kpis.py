@@ -23,6 +23,7 @@ import core as core_mod
 import command_center_routes as cc_mod
 import dashboard_routes as dash_mod
 import kpi_routes as kpi_mod
+import lead_followup_service as lf_mod
 import monthly_kpi_routes as mkpi_mod
 import phase2_routes as p2_mod
 import reports_routes as rep_mod
@@ -172,7 +173,15 @@ class FakeCollection:
         for d in self.docs:
             if _match(d, flt):
                 if "$set" in upd:
-                    d.update(copy.deepcopy(upd["$set"]))
+                    for sk, sv in copy.deepcopy(upd["$set"]).items():
+                        if "." in sk:
+                            cur = d
+                            parts = sk.split(".")
+                            for p in parts[:-1]:
+                                cur = cur.setdefault(p, {})
+                            cur[parts[-1]] = sv
+                        else:
+                            d[sk] = sv
                 if "$push" in upd:
                     for k, v in upd["$push"].items():
                         d.setdefault(k, []).append(copy.deepcopy(v))
@@ -241,7 +250,7 @@ class FakeDB:
 
 def install_fake_db() -> FakeDB:
     fake = FakeDB()
-    for mod in (core_mod, auth_mod, alerts_mod, act_mod, srv_mod, kpi_mod, dash_mod, p2_mod, cc_mod, mkpi_mod, rep_mod):
+    for mod in (core_mod, auth_mod, alerts_mod, act_mod, srv_mod, kpi_mod, dash_mod, p2_mod, cc_mod, mkpi_mod, rep_mod, lf_mod):
         if hasattr(mod, "db"):
             mod.db = fake
     auth_mod.set_db(fake)
@@ -941,6 +950,165 @@ async def run_tests():
         rk_sheet = await client.get("/api/monthly-kpis?month=2026-12&user_id=u-kiran", headers=H(tok["kiran"]))
         assert rk_sheet.status_code == 200 and rk_sheet.json()["template_code"] == "OPERATIONS_SALES"
         assert rk_sheet.json()["active_weight_total"] == 100.0
+
+        # 18. Lead Follow-up Notifications & Calendar Sync (AT-01..AT-14)
+        from datetime import datetime, time as dtime, timedelta as dtd
+        from zoneinfo import ZoneInfo
+        ist = ZoneInfo("Asia/Kolkata")
+        now_ist_fixed = datetime(2026, 12, 10, 10, 0, 0, tzinfo=ist)
+        f_date = "2026-12-12"
+
+        # Super Admin configures escalation threshold; non-super-admin is blocked (403)
+        assert (await client.put("/api/settings/lead-followup", headers=H(tok["manoj"]), json={"overdue_escalation_days": 2})).status_code == 403
+        assert (await client.put("/api/settings/lead-followup", headers=H(tok["kiran"]), json={"overdue_escalation_days": 2})).status_code == 200
+
+        # Register mock Web Push subscription & hook for Kriti and Manoj; omit for Kabir (AT-10)
+        push_calls = []
+        async def _mock_push_sender(sub, payload):
+            push_calls.append((sub["user_id"], payload["title"], payload["url"]))
+            return 201, None
+        lf_mod._PUSH_SENDER_OVERRIDE = _mock_push_sender
+
+        assert (await client.post("/api/push/subscribe", headers=H(tok["kriti"]), json={
+            "endpoint": "https://push.example.test/kriti-sub",
+            "keys": {"p256dh": "k1", "auth": "a1"},
+        })).status_code == 200
+        assert (await client.post("/api/push/subscribe", headers=H(tok["manoj"]), json={
+            "endpoint": "https://push.example.test/manoj-sub",
+            "keys": {"p256dh": "k2", "auth": "a2"},
+        })).status_code == 200
+
+        # Track emails via monkeypatched send_email
+        sent_emails = []
+        orig_send_email = lf_mod.send_email
+        async def _mock_email(*, to, subject, html, reply_to=None):
+            if "fail@" in to:
+                raise RuntimeError("SMTP transient error")
+            sent_emails.append((to, subject, html))
+            return "mock-ok"
+        lf_mod.send_email = _mock_email
+
+        try:
+            # AT-01: Create lead with future follow-up date (no time -> defaults to 09:00 AM IST)
+            rlf = await client.post("/api/leads", headers=H(tok["kriti"]), json={
+                "name": "Rohan Shah",
+                "company": "ABC Automotive",
+                "email": "rohan@abcauto.in",
+                "phone": "9876543210",
+                "source": "Inbound",
+                "status": "New",
+                "temperature": "Hot",
+                "estimated_value_inr": 250000,
+                "owner_id": "u-kriti",
+                "follow_up_date": f_date,
+            })
+            assert rlf.status_code == 200, rlf.text
+            lf_lead = rlf.json()
+            assert lf_lead["follow_up_date"] == f_date and lf_lead["follow_up_time"] is None
+            ev_id = lf_lead["follow_up_event_id"]
+            assert ev_id
+            ev_doc = await db.activities.find_one({"id": ev_id}, {"_id": 0})
+            assert ev_doc and ev_doc["activity_type"] == "Follow-up" and ev_doc["source_type"] == "LEAD_FOLLOWUP"
+            assert "Lead Follow-up" in ev_doc["title"] and ev_doc["lead_id"] == lf_lead["id"]
+            assert ev_doc["due_time"] == "09:00"
+            assert await db.lead_followup_schedules.count_documents({"lead_id": lf_lead["id"], "status": "PENDING"}) == 2
+
+            # Calendar Read-Only guard on linked Lead Follow-up event
+            assert (await client.delete(f"/api/calendar/events/{ev_id}", headers=H(tok["kiran"]))).status_code == 400
+
+            # AT-14: Direct navigation /api/leads/{id} respects OWN visibility
+            assert (await client.get(f"/api/leads/{lf_lead['id']}", headers=H(tok["kriti"]))).status_code == 200
+            assert (await client.get(f"/api/leads/{lf_lead['id']}", headers=H(tok["satvinder"]))).status_code == 403
+            assert (await client.get(f"/api/leads/{lf_lead['id']}", headers=H(tok["manoj"]))).status_code == 200
+
+            # AT-02: Upcoming (1 calendar day before -> 2026-12-11)
+            st_up = await lf_mod.process_lead_followup_notifications(now_override=datetime(2026, 12, 11, 9, 5, tzinfo=ist))
+            assert st_up["upcoming"] == 1 and st_up["due_today"] == 0
+            # Duplicate prevention (AT-13)
+            st_up_dup = await lf_mod.process_lead_followup_notifications(now_override=datetime(2026, 12, 11, 14, 0, tzinfo=ist))
+            assert st_up_dup["upcoming"] == 0
+            assert any("Upcoming lead follow-up" in s for _, s, _ in sent_emails)
+            assert any(uid == "u-kriti" and f"/app/leads?leadId={lf_lead['id']}" == url for uid, _, url in push_calls)
+
+            # AT-03: Due Today on 2026-12-12 before 9 AM -> not due; at 09:05 AM -> sent
+            st_due_early = await lf_mod.process_lead_followup_notifications(now_override=datetime(2026, 12, 12, 8, 55, tzinfo=ist))
+            assert st_due_early["due_today"] == 0
+            st_due = await lf_mod.process_lead_followup_notifications(now_override=datetime(2026, 12, 12, 9, 5, tzinfo=ist))
+            assert st_due["due_today"] == 1
+
+            # AT-04: Overdue once per day on 2026-12-13 (1 day overdue < 2 threshold -> no escalation yet)
+            st_ov1 = await lf_mod.process_lead_followup_notifications(now_override=datetime(2026, 12, 13, 9, 5, tzinfo=ist))
+            assert st_ov1["overdue"] == 1 and st_ov1["escalation"] == 0
+            assert (await lf_mod.process_lead_followup_notifications(now_override=datetime(2026, 12, 13, 18, 0, tzinfo=ist)))["overdue"] == 0
+
+            # AT-09: Day 2 overdue (2026-12-14) reaches threshold=2 -> HOD (Manoj) receives Escalation ONCE + employee gets daily Overdue
+            st_ov2 = await lf_mod.process_lead_followup_notifications(now_override=datetime(2026, 12, 14, 9, 5, tzinfo=ist))
+            assert st_ov2["overdue"] == 1 and st_ov2["escalation"] == 1
+            st_ov2_dup = await lf_mod.process_lead_followup_notifications(now_override=datetime(2026, 12, 14, 17, 0, tzinfo=ist))
+            assert st_ov2_dup["escalation"] == 0 and st_ov2_dup["overdue"] == 0
+            manoj_esc = [n for n in db.notifications.docs if n["user_id"] == "u-manoj" and n.get("notification_type") == "Escalation"]
+            assert len(manoj_esc) == 1 and manoj_esc[0]["link"] == f"/app/leads?leadId={lf_lead['id']}"
+
+            # AT-05: Reschedule follow-up date & time -> updates SAME Calendar event, cancels old pending, creates new schedule
+            r_resched = await client.patch(f"/api/leads/{lf_lead['id']}/follow-up", headers=H(tok["kriti"]), json={
+                "follow_up_date": "2026-12-20",
+                "follow_up_time": "15:30",
+            })
+            assert r_resched.status_code == 200
+            assert await db.activities.count_documents({"lead_id": lf_lead["id"], "source_type": "LEAD_FOLLOWUP"}) == 1
+            ev_after = await db.activities.find_one({"id": ev_id}, {"_id": 0})
+            assert ev_after["calendar_date"] == "2026-12-20" and ev_after["due_time"] == "15:30"
+
+            # AT-08: Reassign lead to Satvinder (who has no push subscription -> push=NOT_APPLICABLE, in-app & email still succeed)
+            r_reas = await client.patch(f"/api/leads/{lf_lead['id']}", headers=H(tok["manoj"]), json={"owner_id": "u-satvinder"})
+            assert r_reas.status_code == 200
+            assert (await db.activities.find_one({"id": ev_id}, {"_id": 0}))["assigned_to"] == "u-satvinder"
+            st_re_due = await lf_mod.process_lead_followup_notifications(now_override=datetime(2026, 12, 20, 15, 35, tzinfo=ist))
+            assert st_re_due["due_today"] == 1
+            re_notif = [n for n in db.notifications.docs if n["user_id"] == "u-satvinder" and n.get("lead_id") == lf_lead["id"]]
+            assert len(re_notif) == 1 and re_notif[0]["push_status"] == "NOT_APPLICABLE" and re_notif[0]["email_status"] == "SENT"
+
+            # AT-11: Email failure does NOT block In-App or Push, and records email_status=FAILED
+            await db.users.update_one({"id": "u-kriti"}, {"$set": {"email": "fail@focusengineering.in"}})
+            rlf2 = await client.post("/api/leads", headers=H(tok["kriti"]), json={
+                "name": "Meera Nair",
+                "company": "PQR Enterprises",
+                "email": "meera@pqr.in",
+                "owner_id": "u-kriti",
+                "follow_up_date": "2026-12-05",
+                "follow_up_time": "08:00",
+            })
+            assert rlf2.status_code == 200
+            fail_notifs = [n for n in db.notifications.docs if n.get("lead_id") == rlf2.json()["id"]]
+            assert len(fail_notifs) >= 1 and fail_notifs[0]["in_app_status"] == "SENT"
+            assert fail_notifs[0]["email_status"] == "FAILED" and fail_notifs[0]["push_status"] == "SENT"
+
+            # AT-06: Complete follow-up -> marks Calendar Completed and stops future reminders
+            r_done = await client.patch(f"/api/leads/{lf_lead['id']}/follow-up", headers=H(tok["satvinder"]), json={
+                "follow_up_status": "Completed",
+            })
+            assert r_done.status_code == 200 and r_done.json()["follow_up_status"] == "Completed"
+            assert (await db.activities.find_one({"id": ev_id}, {"_id": 0}))["status"] == "Completed"
+            assert await db.lead_followup_schedules.count_documents({"lead_id": lf_lead["id"], "status": "PENDING"}) == 0
+
+            # AT-07: Clear / cancel follow-up -> removes active orphan Calendar entry
+            r_clr_lead = await client.post("/api/leads", headers=H(tok["kriti"]), json={
+                "name": "Arjun Mehta",
+                "company": "XYZ Motors",
+                "owner_id": "u-kriti",
+                "follow_up_date": "2026-12-25",
+            })
+            assert r_clr_lead.status_code == 200
+            clr_id = r_clr_lead.json()["id"]
+            assert await db.activities.count_documents({"lead_id": clr_id, "source_type": "LEAD_FOLLOWUP"}) == 1
+            assert (await client.patch(f"/api/leads/{clr_id}/follow-up", headers=H(tok["kriti"]), json={
+                "follow_up_date": None,
+            })).status_code == 200
+            assert await db.activities.count_documents({"lead_id": clr_id, "source_type": "LEAD_FOLLOWUP"}) == 0
+            assert await db.lead_followup_schedules.count_documents({"lead_id": clr_id, "status": "PENDING"}) == 0
+        finally:
+            lf_mod._PUSH_SENDER_OVERRIDE = None
+            lf_mod.send_email = orig_send_email
 
     print("ALL_COMMAND_CENTER_AND_MONTHLY_KPI_TESTS_PASSED")
 

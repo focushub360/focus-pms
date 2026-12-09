@@ -17,6 +17,8 @@ export function makeCrudPage({
   allowAllAccess = false,
   supportsArchive = false,
   extraOptionsLoader,
+  renderHeaderExtra,
+  renderPageExtra,
 }) {
   return function Page() {
     const { user } = useAuth();
@@ -70,11 +72,17 @@ export function makeCrudPage({
     const save = async (e) => {
       e.preventDefault();
       try {
+        const body = { ...form };
+        for (const f of fields) {
+          if ((f.type === "date" || f.type === "time") && body[f.key] === "") {
+            body[f.key] = null;
+          }
+        }
         if (editingRow) {
-          await api.patch(`${endpoint}/${editingRow.id}`, form);
+          await api.patch(`${endpoint}/${editingRow.id}`, body);
           toast.success("Updated successfully");
         } else {
-          await api.post(endpoint, form);
+          await api.post(endpoint, body);
           toast.success("Saved");
         }
         setShow(false);
@@ -127,6 +135,7 @@ export function makeCrudPage({
               </label>
             )}
             {canCreate && entity && <button className="fe-btn-secondary" onClick={() => setImporting(true)} data-testid={`${testid}-import`}>Bulk import</button>}
+            {renderHeaderExtra && renderHeaderExtra(user, load)}
             {canCreate && <button className="fe-btn-primary" onClick={openCreate} data-testid={`${testid}-new`}>+ New</button>}
           </div>
         </div>
@@ -135,11 +144,12 @@ export function makeCrudPage({
           <table className="fe-table">
             <thead><tr>{headers.map((h, i) => <th key={`${h}-${i}`}>{h}</th>)}</tr></thead>
             <tbody>
-              {rows.map((r) => rowRender(r, users, load, { canEdit: canModifyRestricted, openEdit, toggleArchive, removeRow }))}
+              {rows.map((r) => rowRender(r, users, load, { canEdit: canModifyRestricted, openEdit, toggleArchive, removeRow, user }))}
               {rows.length === 0 && <tr><td colSpan={headers.length} className="text-center text-slate-400 py-6">No records yet.</td></tr>}
             </tbody>
           </table>
         </div>
+        {renderPageExtra && renderPageExtra({ rows, users, reload: load, user, canEdit: canModifyRestricted })}
         {show && (
           <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-50 flex items-start justify-center p-4 overflow-y-auto">
             <form onSubmit={save} className="bg-white rounded-xl shadow-xl max-w-2xl w-full my-8 p-6 border border-slate-200">
@@ -147,7 +157,7 @@ export function makeCrudPage({
                 {editingRow ? `Edit ${title.slice(0, -1)}` : `New ${title.slice(0, -1)}`}
               </h2>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
-                {fields.map((f) => (
+                {fields.filter((f) => !f.showWhen || f.showWhen(form)).map((f) => (
                   <div key={f.key} className={f.full ? "md:col-span-2" : ""}>
                     <label className="fe-kpi-label">{f.label}</label>
                     {f.type === "select" ? (

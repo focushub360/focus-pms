@@ -14,6 +14,7 @@ from activity_routes import IST, detect_missed_calendar_activities, is_working_d
 from auth import get_current_user
 from core import db, now_iso
 from email_service import _wrap, send_email
+from lead_followup_service import process_lead_followup_notifications
 from phase2_routes import hod_user
 
 router = APIRouter(prefix="/api")
@@ -108,11 +109,17 @@ async def run_missed_calendar() -> int:
     return len(missed)
 
 
+async def run_lead_followups() -> int:
+    stats = await process_lead_followup_notifications()
+    return sum(stats.values())
+
+
 JOBS = {
     "activity-reminders": run_reminders,
     "missed-reports": run_missed,
     "missed-calendar": run_missed_calendar,
     "hod-summary": run_hod_summary,
+    "lead-followups": run_lead_followups,
 }
 
 

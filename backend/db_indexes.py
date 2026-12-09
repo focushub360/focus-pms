@@ -87,8 +87,15 @@ INDEX_SPECIFICATIONS = [
     ("projects", [("project_manager_id", 1)], {"name": "idx_projects_pm"}),
     ("projects", [("created_at", -1)], {"name": "idx_projects_created_at_desc"}),
 
-    # Notifications
+    # Notifications & Lead Follow-up Sync
     ("notifications", [("user_id", 1), ("read", 1)], {"name": "idx_notifications_user_read"}),
+    ("notifications", [("dedupe_key", 1)], {"unique": True, "sparse": True, "name": "idx_notifications_dedupe_key_unique"}),
+    ("activities", [("lead_id", 1), ("source_type", 1)], {"name": "idx_activities_lead_source"}),
+    ("lead_followup_schedules", [("dedupe_key", 1)], {"unique": True, "name": "idx_lf_schedules_dedupe_unique"}),
+    ("lead_followup_schedules", [("lead_id", 1), ("status", 1)], {"name": "idx_lf_schedules_lead_status"}),
+    ("lead_followup_deliveries", [("lead_id", 1), ("created_at", -1)], {"name": "idx_lf_deliveries_lead"}),
+    ("push_subscriptions", [("endpoint", 1)], {"unique": True, "name": "idx_push_subs_endpoint_unique"}),
+    ("push_subscriptions", [("user_id", 1), ("active", 1)], {"name": "idx_push_subs_user_active"}),
 
     # Cron Runs
     ("cron_runs", [("run_id", 1)], {"unique": True, "name": "idx_cron_runs_run_id_unique"}),

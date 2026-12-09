@@ -224,6 +224,8 @@ async def update_event(eid: str, payload: EventIn, scope: str = "this", user: di
     old = await db.activities.find_one({"id": eid}, {"_id": 0})
     if not old:
         raise HTTPException(status_code=404, detail="Activity not found")
+    if old.get("source_type") == "LEAD_FOLLOWUP":
+        raise HTTPException(status_code=400, detail="Lead follow-up activities are managed from the Lead record")
     _validate(payload)
     d = await _norm(payload, user, old["assigned_to"])
     d["updated_at"] = now_iso()
@@ -294,6 +296,8 @@ async def delete_event(eid: str, scope: str = "this", user: dict = Depends(requi
     old = await db.activities.find_one({"id": eid}, {"_id": 0})
     if not old:
         raise HTTPException(status_code=404, detail="Activity not found")
+    if old.get("source_type") == "LEAD_FOLLOWUP":
+        raise HTTPException(status_code=400, detail="Lead follow-up activities are managed from the Lead record")
     if scope == "series" and old.get("series_id"):
         res = await db.activities.delete_many({"series_id": old["series_id"], "status": {"$ne": "Completed"}})
         await audit(user, "ACTIVITY_SERIES_DELETED", "activity", old["series_id"], details={"deleted": res.deleted_count, "title": old["title"]})

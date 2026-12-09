@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "@/lib/api";
-import { Bell, Search, X } from "lucide-react";
+import { Bell, BellRing, Search, X } from "lucide-react";
+import { toast } from "sonner";
+import {
+  getPushPermission,
+  isPushSupported,
+  subscribeBrowserPush,
+  unsubscribeBrowserPush,
+} from "@/lib/push";
 
 function useOutside(ref, cb) {
   useEffect(() => {
@@ -155,9 +162,18 @@ export function GlobalSearch() {
   );
 }
 
+const NOTIF_LABEL = {
+  LEAD_FOLLOWUP_UPCOMING: { text: "Upcoming", cls: "fe-chip-blue" },
+  LEAD_FOLLOWUP_DUE: { text: "Due Today", cls: "fe-chip-orange" },
+  LEAD_FOLLOWUP_OVERDUE: { text: "Overdue", cls: "fe-chip-red" },
+  LEAD_FOLLOWUP_ESCALATION: { text: "Escalation", cls: "fe-chip-purple" },
+};
+
 export function Notifications() {
   const [items, setItems] = useState([]);
   const [open, setOpen] = useState(false);
+  const [pushState, setPushState] = useState(() => getPushPermission());
+  const [pushSubscribed, setPushSubscribed] = useState(false);
   const ref = useRef(null);
   const nav = useNavigate();
   useOutside(ref, () => setOpen(false));
@@ -168,6 +184,39 @@ export function Notifications() {
     const t = setInterval(load, 20000);
     return () => clearInterval(t);
   }, []);
+
+  useEffect(() => {
+    if (!isPushSupported()) return;
+    setPushState(getPushPermission());
+    if (getPushPermission() === "granted") {
+      subscribeBrowserPush({ requestPermission: false })
+        .then((r) => { if (r?.ok) setPushSubscribed(true); })
+        .catch(() => {});
+    }
+  }, []);
+
+  const togglePush = async () => {
+    if (!isPushSupported()) return toast.info("Browser push is not supported in this browser");
+    if (pushState === "denied") return toast.error("Browser notifications are blocked in browser settings");
+    if (pushSubscribed) {
+      await unsubscribeBrowserPush();
+      setPushSubscribed(false);
+      toast.success("Browser push disabled");
+      return;
+    }
+    try {
+      const res = await subscribeBrowserPush({ requestPermission: true });
+      setPushState(getPushPermission());
+      if (res.ok) {
+        setPushSubscribed(true);
+        toast.success("Browser push notifications enabled");
+      } else if (res.status === "denied") {
+        toast.error("Browser notification permission denied — in-app & email alerts remain active");
+      }
+    } catch {
+      toast.error("Could not enable browser push");
+    }
+  };
 
   return (
     <div className="relative" ref={ref}>
@@ -188,32 +237,54 @@ export function Notifications() {
         )}
       </button>
       {open && (
-        <div className="absolute right-0 z-50 mt-2 w-72 sm:w-80 bg-white/95 backdrop-blur-xl border border-slate-200/80 rounded-2xl shadow-2xl overflow-hidden" data-testid="notifications-panel">
-          <div className="px-4 py-3 border-b border-slate-100/90 text-sm font-semibold text-[#262262] flex items-center justify-between">
-            <span className="font-bold">Notifications</span>
-            {items.length > 0 && <span className="text-xs text-blue-600 font-semibold">{items.length} new</span>}
+        <div className="absolute right-0 z-50 mt-2 w-80 sm:w-96 bg-white/95 backdrop-blur-xl border border-slate-200/80 rounded-2xl shadow-2xl overflow-hidden" data-testid="notifications-panel">
+          <div className="px-4 py-3 border-b border-slate-100/90 text-sm font-semibold text-[#262262] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="font-bold">Notifications</span>
+              {items.length > 0 && <span className="text-xs text-blue-600 font-semibold">{items.length} new</span>}
+            </div>
+            {isPushSupported() && (
+              <button
+                type="button"
+                onClick={togglePush}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
+                  pushState === "denied"
+                    ? "bg-slate-100 text-slate-400 border-slate-200"
+                    : pushSubscribed
+                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    : "bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100"
+                }`}
+                data-testid="push-toggle-btn"
+              >
+                <BellRing size={11} />
+                {pushState === "denied" ? "Push Blocked" : pushSubscribed ? "Push On" : "Enable Push"}
+              </button>
+            )}
           </div>
           <div className="max-h-80 overflow-y-auto">
             {items.length === 0 ? (
               <div className="p-4 text-sm text-center text-slate-400">You're all caught up.</div>
             ) : (
-              items.map((n, i) => (
-                <button
-                  key={i}
-                  onClick={() => {
-                    setOpen(false);
-                    if (n.id) {
-                      api.post(`/notifications/${n.id}/read`).catch(() => { });
-                      setItems((x) => x.filter((y) => y !== n));
-                    }
-                    n.link && nav(n.link);
-                  }}
-                  className="block w-full text-left px-4 py-2.5 text-sm hover:bg-slate-50 border-b border-slate-50 transition-colors"
-                >
-                  <span className="fe-chip fe-chip-blue mr-2 text-[10px]">{n.type}</span>
-                  <span className="text-slate-700">{n.title}</span>
-                </button>
-              ))
+              items.map((n, i) => {
+                const badge = NOTIF_LABEL[n.type] || { text: n.type, cls: "fe-chip-blue" };
+                return (
+                  <button
+                    key={n.id || i}
+                    onClick={() => {
+                      setOpen(false);
+                      if (n.id) {
+                        api.post(`/notifications/${n.id}/read`).catch(() => { });
+                        setItems((x) => x.filter((y) => y !== n));
+                      }
+                      n.link && nav(n.link);
+                    }}
+                    className="block w-full text-left px-4 py-2.5 text-sm hover:bg-slate-50 border-b border-slate-50 transition-colors cursor-pointer"
+                  >
+                    <span className={`fe-chip ${badge.cls} mr-2 text-[10px]`}>{badge.text}</span>
+                    <span className="text-slate-700">{n.title}</span>
+                  </button>
+                );
+              })
             )}
           </div>
         </div>

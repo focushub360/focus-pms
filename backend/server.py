@@ -2,6 +2,7 @@
 FastAPI backend with MongoDB. All routes under /api."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -40,6 +41,12 @@ from import_routes import router as import_router
 from reports_routes import router as reports_router
 from command_center_routes import router as command_center_router
 from monthly_kpi_routes import router as monthly_kpi_router
+from lead_followup_service import (
+    normalize_follow_up_fields,
+    process_lead_followup_notifications,
+    router as lead_followup_router,
+    sync_lead_followup,
+)
 from storage import init_storage
 from phase2_routes import apply_core_defaults, init_approver_settings, router as phase2_router
 from metrics import STAGES
@@ -247,6 +254,9 @@ class LeadIn(BaseModel):
     estimated_value_inr: float = Field(default=0, ge=0)
     owner_id: str
     notes: str = ""
+    follow_up_date: Optional[str] = None
+    follow_up_time: Optional[str] = None
+    follow_up_status: Optional[str] = None
 
 
 class LeadUpdateIn(BaseModel):
@@ -261,6 +271,9 @@ class LeadUpdateIn(BaseModel):
     estimated_value_inr: Optional[float] = Field(default=None, ge=0)
     owner_id: Optional[str] = None
     notes: Optional[str] = None
+    follow_up_date: Optional[str] = None
+    follow_up_time: Optional[str] = None
+    follow_up_status: Optional[str] = None
 
 
 class AccountIn(BaseModel):
@@ -925,7 +938,8 @@ async def convert_lead(lead_id: str, payload: ConvertLeadIn, user: dict = Depend
            "department": "Sales & Marketing", "created_by": user["id"], "created_at": now_iso(), "updated_at": now_iso()}
     await db.opportunities.insert_one(opp)
     opp.pop("_id", None)
-    await db.leads.update_one({"id": lead_id}, {"$set": {"status": "Converted", "related_account_id": acc["id"], "related_opportunity_id": opp["id"], "updated_at": now_iso()}})
+    await db.leads.update_one({"id": lead_id}, {"$set": {"status": "Converted", "follow_up_status": "Completed" if lead.get("follow_up_date") else lead.get("follow_up_status"), "related_account_id": acc["id"], "related_opportunity_id": opp["id"], "updated_at": now_iso()}})
+    await sync_lead_followup(lead_id, actor=user)
     await audit(user, "LEAD_CONVERTED", "lead", lead_id, {"account_id": acc["id"], "opportunity_id": opp["id"]},
                 previous={"status": lead.get("status")}, new={"status": "Converted"})
     return {"account": acc, "opportunity": opp}
@@ -952,6 +966,19 @@ async def list_leads(
     return await _generic_crud_list(db.leads, user, include_archived=include_archived)
 
 
+@api.get("/leads/{lead_id}")
+async def get_lead(
+    lead_id: str,
+    user: dict = Depends(require_permission("SALES_LEAD_MANAGE")),
+):
+    lead = await db.leads.find_one({"id": lead_id}, {"_id": 0})
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+    if not user.get("is_super_admin") and user.get("data_visibility") == "OWN" and lead.get("owner_id") != user["id"]:
+        raise HTTPException(status_code=403, detail="Not authorized to view this lead")
+    return lead
+
+
 @api.post("/leads")
 async def create_lead(payload: LeadIn, user: dict = Depends(require_permission("SALES_LEAD_MANAGE"))):
     if payload.temperature not in LEAD_TEMPERATURES:
@@ -961,12 +988,18 @@ async def create_lead(payload: LeadIn, user: dict = Depends(require_permission("
         dup_q.append({"email": {"$regex": f"^{re.escape(payload.email.strip())}$", "$options": "i"}})
     if await db.leads.find_one({"$or": dup_q, "is_archived": {"$ne": True}}):
         raise HTTPException(status_code=400, detail="Duplicate lead: same contact/company or email already exists")
+    d_norm, t_norm, st_norm = normalize_follow_up_fields(payload.follow_up_date, payload.follow_up_time, payload.follow_up_status)
     n = await db.leads.count_documents({}) + 1
-    lead = {"id": str(uuid.uuid4()), "lead_code": f"LD-{n:05d}", **payload.model_dump(), "is_archived": False, "created_at": now_iso(), "updated_at": now_iso(), "created_by": user["id"]}
+    data = payload.model_dump()
+    data["follow_up_date"] = d_norm
+    data["follow_up_time"] = t_norm
+    data["follow_up_status"] = st_norm or ("Pending" if d_norm else None)
+    lead = {"id": str(uuid.uuid4()), "lead_code": f"LD-{n:05d}", **data, "is_archived": False, "created_at": now_iso(), "updated_at": now_iso(), "created_by": user["id"]}
     await db.leads.insert_one(lead)
+    if d_norm:
+        await sync_lead_followup(lead["id"], actor=user)
     await audit(user, "LEAD_CREATED", "lead", lead["id"], {"temperature": payload.temperature})
-    lead.pop("_id", None)
-    return lead
+    return await db.leads.find_one({"id": lead["id"]}, {"_id": 0})
 
 
 @api.patch("/leads/{lead_id}")
@@ -979,8 +1012,23 @@ async def update_lead(lead_id: str, payload: LeadUpdateIn, user: dict = Depends(
         raise HTTPException(status_code=400, detail=f"Invalid temperature. Allowed: {', '.join(LEAD_TEMPERATURES)}")
     if not updates:
         return lead
+    if any(k in updates for k in ("follow_up_date", "follow_up_time", "follow_up_status")):
+        next_d = updates.get("follow_up_date", lead.get("follow_up_date"))
+        next_t = updates.get("follow_up_time", lead.get("follow_up_time"))
+        next_st = updates.get("follow_up_status", lead.get("follow_up_status"))
+        d_norm, t_norm, st_norm = normalize_follow_up_fields(next_d, next_t, next_st)
+        updates["follow_up_date"] = d_norm
+        updates["follow_up_time"] = t_norm
+        if not d_norm:
+            updates["follow_up_status"] = "Cancelled" if lead.get("follow_up_date") else None
+        elif "follow_up_status" not in updates and (d_norm != lead.get("follow_up_date") or t_norm != lead.get("follow_up_time")):
+            updates["follow_up_status"] = "Pending"
+        else:
+            updates["follow_up_status"] = st_norm or "Pending"
     updates["updated_at"] = now_iso()
     await db.leads.update_one({"id": lead_id}, {"$set": updates})
+    if any(k in updates for k in ("follow_up_date", "follow_up_time", "follow_up_status", "owner_id", "status", "name", "company", "email", "phone", "notes")):
+        await sync_lead_followup(lead_id, actor=user)
     prev = {k: lead.get(k) for k in updates if k != "updated_at" and lead.get(k) != updates[k]}
     if prev:
         await audit(user, "LEAD_UPDATED", "lead", lead_id, {"fields": list(prev.keys())}, previous=prev, new={k: updates[k] for k in prev})
@@ -996,6 +1044,7 @@ async def archive_lead(lead_id: str, user: dict = Depends(require_edit_archive()
         {"id": lead_id},
         {"$set": {"is_archived": True, "archived_at": now_iso(), "archived_by": user["id"], "updated_at": now_iso()}},
     )
+    await sync_lead_followup(lead_id, actor=user)
     await audit(user, "LEAD_ARCHIVED", "lead", lead_id, {"name": lead.get("name"), "company": lead.get("company")})
     return await db.leads.find_one({"id": lead_id}, {"_id": 0})
 
@@ -1009,6 +1058,7 @@ async def restore_lead(lead_id: str, user: dict = Depends(require_edit_archive()
         {"id": lead_id},
         {"$set": {"is_archived": False, "updated_at": now_iso()}},
     )
+    await sync_lead_followup(lead_id, actor=user)
     await audit(user, "LEAD_RESTORED", "lead", lead_id, {"name": lead.get("name"), "company": lead.get("company")})
     return await db.leads.find_one({"id": lead_id}, {"_id": 0})
 
@@ -1141,6 +1191,22 @@ app.include_router(import_router)
 app.include_router(reports_router)
 app.include_router(command_center_router)
 app.include_router(monthly_kpi_router)
+app.include_router(lead_followup_router)
+
+_followup_worker_task: Optional[asyncio.Task] = None
+
+
+async def _lead_followup_worker():
+    """Server-side periodic sweep for Lead Follow-up reminders & HOD escalation (independent of active logins)."""
+    await asyncio.sleep(5)
+    while True:
+        try:
+            await process_lead_followup_notifications()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Lead follow-up background sweep note: %s", exc)
+        await asyncio.sleep(60)
 
 
 @app.on_event("startup")
@@ -1171,10 +1237,22 @@ async def _startup():
     except Exception as e:
         logger.warning("Storage initialization warning: %s", e)
 
+    # 4. Start server-side Lead Follow-up notification scheduler
+    global _followup_worker_task
+    if db_ok and os.environ.get("DISABLE_BACKGROUND_WORKERS") != "1":
+        _followup_worker_task = asyncio.create_task(_lead_followup_worker())
+
     logger.info("TaskBoard backend ready for traffic")
 
 
 @app.on_event("shutdown")
 async def _shutdown():
     logger.info("Shutting down TaskBoard backend...")
+    global _followup_worker_task
+    if _followup_worker_task and not _followup_worker_task.done():
+        _followup_worker_task.cancel()
+        try:
+            await _followup_worker_task
+        except asyncio.CancelledError:
+            pass
     client.close()

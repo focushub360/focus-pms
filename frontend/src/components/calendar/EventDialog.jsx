@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   X,
   Calendar,
@@ -14,6 +15,7 @@ import {
   Link2,
   Tag,
   Check,
+  ExternalLink,
 } from "lucide-react";
 import { api, canEditArchive, errMsg } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -81,6 +83,8 @@ function useCrm() {
 }
 
 function ReadonlyModal({ e, onClose }) {
+  const nav = useNavigate();
+  const isLeadFollowup = e?.source_type === "LEAD_FOLLOWUP";
   return (
     <div className="space-y-4" data-testid="event-readonly">
       <div className="flex items-center justify-between pb-3 border-b border-slate-100">
@@ -104,12 +108,22 @@ function ReadonlyModal({ e, onClose }) {
         </div>
       ) : (
         <div className="space-y-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="fe-chip fe-chip-blue">{e.activity_type}</span>
+            {e.status && (
+              <span className={`fe-chip ${e.status === "Completed" ? "fe-chip-green" : "fe-chip-orange"}`}>
+                {e.status}
+              </span>
+            )}
             <span className="text-xs text-slate-500">
               {e.visibility === "TEAM" ? "Shared team event" : "Private"}
             </span>
           </div>
+          {isLeadFollowup && (
+            <div className="p-3 bg-blue-50/70 border border-blue-100 rounded-xl text-xs text-blue-900">
+              Follow-up date, time, and completion are managed on the Lead record.
+            </div>
+          )}
           {e.location && (
             <div className="text-xs text-slate-600 flex items-center gap-1.5">
               <MapPin size={14} className="text-slate-400" />
@@ -124,7 +138,20 @@ function ReadonlyModal({ e, onClose }) {
         </div>
       )}
 
-      <div className="flex justify-end pt-3">
+      <div className="flex justify-end gap-2 pt-3">
+        {e.lead_id && !e.busy && (
+          <button
+            type="button"
+            className="fe-btn-primary inline-flex items-center gap-1.5"
+            data-testid="event-open-lead"
+            onClick={() => {
+              onClose();
+              nav(`/app/leads?leadId=${e.lead_id}`);
+            }}
+          >
+            <ExternalLink size={14} /> Open Lead
+          </button>
+        )}
         <button className="fe-btn-secondary" onClick={onClose} data-testid="event-close">
           Close
         </button>
@@ -137,8 +164,9 @@ export default function EventDialog({ event, day, hour, meta, onClose, onSaved }
   const { user } = useAuth();
   const crm = useCrm();
 
-  // PRD 3.5: Creating own activities is open to all; Edit/Delete is restricted to Superadmin, Kiran Kulkarni & Manoj Mohan
-  const editable = !event || (!event.system && !event.busy && canEditArchive(user));
+  // PRD 3.5 & Lead Follow-up PRD Section 6: Lead Follow-up linked activities remain read-only on Calendar
+  const isLeadFollowup = Boolean(event && (event.source_type === "LEAD_FOLLOWUP" || event.read_only));
+  const editable = !event || (!event.system && !event.busy && !isLeadFollowup && canEditArchive(user));
 
   const [f, setF] = useState(() =>
     event && !event.system && !event.busy

@@ -1,9 +1,86 @@
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { makeCrudPage } from "./_crud";
 import ConvertLead from "@/components/ConvertLead";
+import { EscalationSettingsModal, LeadFollowUpModal } from "@/components/leads/LeadFollowUpModal";
 import { api, errMsg, fmtINR } from "@/lib/api";
 import { toast } from "sonner";
 
 const TEMP_CHIP = { Hot: "fe-chip-red", Warm: "fe-chip-orange", Cold: "fe-chip-cyan" };
+
+function LeadsDeepLinkController({ rows, users, reload, user, canEdit, followUpLead, setFollowUpLead }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const leadId = searchParams.get("leadId");
+
+  useEffect(() => {
+    if (!leadId) return;
+    const found = rows.find((r) => r.id === leadId);
+    if (found) {
+      setFollowUpLead(found);
+      return;
+    }
+    api
+      .get(`/leads/${leadId}`)
+      .then((res) => {
+        if (res.data) setFollowUpLead(res.data);
+      })
+      .catch((e) => toast.error(errMsg(e)));
+  }, [leadId, rows, setFollowUpLead]);
+
+  const closeModal = () => {
+    setFollowUpLead(null);
+    if (leadId) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("leadId");
+      setSearchParams(next, { replace: true });
+    }
+  };
+
+  if (!followUpLead) return null;
+  const canManageFollowUp = Boolean(
+    user?.is_super_admin || canEdit || followUpLead.owner_id === user?.id
+  );
+  return (
+    <LeadFollowUpModal
+      lead={followUpLead}
+      users={users}
+      canManageFollowUp={canManageFollowUp}
+      onClose={closeModal}
+      onSaved={reload}
+    />
+  );
+}
+
+function LeadsPageShellExtras({ rows, users, reload, user, canEdit }) {
+  const [followUpLead, setFollowUpLead] = useState(null);
+  const [showEscSettings, setShowEscSettings] = useState(false);
+
+  useEffect(() => {
+    const onOpenFollowUp = (ev) => setFollowUpLead(ev.detail);
+    const onOpenEsc = () => setShowEscSettings(true);
+    window.addEventListener("fe-open-lead-followup", onOpenFollowUp);
+    window.addEventListener("fe-open-lead-escalation", onOpenEsc);
+    return () => {
+      window.removeEventListener("fe-open-lead-followup", onOpenFollowUp);
+      window.removeEventListener("fe-open-lead-escalation", onOpenEsc);
+    };
+  }, []);
+
+  return (
+    <>
+      <LeadsDeepLinkController
+        rows={rows}
+        users={users}
+        reload={reload}
+        user={user}
+        canEdit={canEdit}
+        followUpLead={followUpLead}
+        setFollowUpLead={setFollowUpLead}
+      />
+      {showEscSettings && <EscalationSettingsModal onClose={() => setShowEscSettings(false)} />}
+    </>
+  );
+}
 
 export const Leads = makeCrudPage({
   title: "Leads",
@@ -12,8 +89,20 @@ export const Leads = makeCrudPage({
   perm: "SALES_LEAD_MANAGE",
   testid: "leads-page",
   supportsArchive: true,
-  headers: ["Lead ID", "Name", "Company / Account", "Temp", "Status", "Est. Value", "Source", "Owner", "Actions"],
-  defaultForm: { name: "", company: "", email: "", phone: "", source: "Outbound", campaign_id: "", status: "New", temperature: "Warm", estimated_value_inr: 0, owner_id: "", notes: "" },
+  headers: ["Lead ID", "Name", "Company / Account", "Temp", "Status", "Follow-up", "Est. Value", "Source", "Owner", "Actions"],
+  defaultForm: { name: "", company: "", email: "", phone: "", source: "Outbound", campaign_id: "", status: "New", temperature: "Warm", estimated_value_inr: 0, owner_id: "", follow_up_date: "", follow_up_time: "", follow_up_status: "Pending", notes: "" },
+  renderHeaderExtra: (user) =>
+    user?.is_super_admin ? (
+      <button
+        type="button"
+        onClick={() => window.dispatchEvent(new CustomEvent("fe-open-lead-escalation"))}
+        className="fe-btn-secondary"
+        data-testid="lead-escalation-settings-btn"
+      >
+        Escalation Rules
+      </button>
+    ) : null,
+  renderPageExtra: (ctx) => <LeadsPageShellExtras {...ctx} />,
   extraOptionsLoader: async () => {
     try {
       const r = await api.get("/accounts");
@@ -32,10 +121,14 @@ export const Leads = makeCrudPage({
     { key: "source", label: "Source", type: "select", options: ["Outbound", "Inbound", "Referral", "Campaign", "Event"] },
     { key: "status", label: "Status", type: "select", options: ["New", "Contacted", "Qualified", "Converted", "Disqualified"] },
     { key: "owner_id", label: "Owner", type: "users" },
+    { key: "follow_up_date", label: "Follow-up Date", type: "date" },
+    { key: "follow_up_time", label: "Follow-up Time (Optional, 9 AM default)", type: "time" },
+    { key: "follow_up_status", label: "Follow-up Status", type: "select", options: ["Pending", "Completed", "Cancelled"], showWhen: (f) => Boolean(f.follow_up_date) },
     { key: "notes", label: "Notes", full: true },
   ],
-  rowRender: (r, users, reload, { canEdit, openEdit, toggleArchive }) => {
+  rowRender: (r, users, reload, { canEdit, openEdit, toggleArchive, user }) => {
     const temp = r.temperature || "Warm";
+    const canManageFollowUp = Boolean(user?.is_super_admin || canEdit || r.owner_id === user?.id);
     const changeTemp = async (nextTemp) => {
       try {
         await api.patch(`/leads/${r.id}`, { temperature: nextTemp });
@@ -43,6 +136,14 @@ export const Leads = makeCrudPage({
         reload();
       } catch (e) { toast.error(errMsg(e)); }
     };
+    const fuDate = r.follow_up_date;
+    const fuStatus = r.follow_up_status || (fuDate ? "Pending" : "");
+    const fuBadgeCls =
+      fuStatus === "Completed"
+        ? "fe-chip-green"
+        : fuStatus === "Cancelled"
+          ? "fe-chip-orange"
+          : "fe-chip-blue";
     return (
       <tr key={r.id} data-testid={`lead-${r.id}`} className={r.is_archived ? "opacity-60" : ""}>
         <td className="text-xs text-slate-500">
@@ -66,10 +167,32 @@ export const Leads = makeCrudPage({
           </select>
         </td>
         <td><span className="fe-chip fe-chip-blue">{r.status}</span></td>
+        <td className="text-xs">
+          {fuDate ? (
+            <div className="space-y-0.5">
+              <div className="font-semibold text-slate-700">
+                {fuDate} {r.follow_up_time || "09:00"}
+              </div>
+              <span className={`fe-chip ${fuBadgeCls}`}>{fuStatus}</span>
+            </div>
+          ) : (
+            <span className="text-slate-400">—</span>
+          )}
+        </td>
         <td className="font-semibold">{fmtINR(r.estimated_value_inr || 0)}</td>
         <td>{r.source}</td>
         <td>{users.find((u) => u.id === r.owner_id)?.name || "—"}</td>
         <td className="whitespace-nowrap space-x-2">
+          {!r.is_archived && canManageFollowUp && (
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent("fe-open-lead-followup", { detail: r }))}
+              className="text-xs font-semibold text-indigo-700 hover:underline cursor-pointer"
+              data-testid={`followup-lead-${r.id}`}
+            >
+              Follow-up
+            </button>
+          )}
           {!r.is_archived && <ConvertLead lead={r} onDone={reload} />}
           {canEdit && (
             <>
