@@ -1,48 +1,60 @@
-import React, { useCallback, useEffect, useState, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import {
-  ChevronLeft,
-  ChevronRight,
-  Plus,
-  Search,
-  Calendar as CalIcon,
-  Bell,
-  Clock,
-  Sparkles,
-  ShieldAlert,
-} from "lucide-react";
+import { X, CheckSquare, Clock } from "lucide-react";
 import { api, canApproveMissedCalendar, errMsg } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { toast } from "sonner";
+import CalendarToolbar from "@/components/calendar/CalendarToolbar";
+import CalendarSidebar from "@/components/calendar/CalendarSidebar";
 import MonthGrid from "@/components/calendar/MonthGrid";
 import DayAgendaTimeline from "@/components/calendar/DayAgendaTimeline";
 import ActionChecklist from "@/components/calendar/ActionChecklist";
 import MissedApprovalsPanel from "@/components/calendar/MissedApprovalsPanel";
 import { WeekView, DayView, AgendaView, YearView } from "@/components/calendar/Views";
 import EventDialog from "@/components/calendar/EventDialog";
-import { rangeFor, step, title, todayKey, keyOf } from "@/components/calendar/utils";
-
-const GOOGLE_VIEWS = ["month", "week", "day", "agenda"];
+import {
+  buildMemberColorMap,
+  keyOf,
+  monthEnd,
+  monthStart,
+  rangeFor,
+  step,
+  todayKey,
+} from "@/components/calendar/utils";
 
 export default function CalendarPage() {
   const { user } = useAuth();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [searchParams] = useSearchParams();
   const urlDate = searchParams.get("date");
   const initialTab = searchParams.get("tab") === "approvals" ? "approvals" : "calendar";
 
-  // Google Calendar View Mode
+  const isSuperAdmin = Boolean(user?.is_super_admin);
+
+  // Page tab & Google Calendar-style view state
   const [pageTab, setPageTab] = useState(initialTab);
   const [view, setView] = useState("month");
-
-  // Default anchor & selected date to URL param or current IST date
   const [anchor, setAnchor] = useState(() => urlDate || todayKey());
-
   const [selectedDate, setSelectedDate] = useState(() => urlDate || todayKey());
+
+  // Layout panels
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [rightPanelOpen, setRightPanelOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1280 : true
+  );
+  const [rightPanelTab, setRightPanelTab] = useState("checklist"); // "checklist" | "schedule"
 
   // Search & Filters
   const [searchQuery, setSearchQuery] = useState("");
-  const [scope, setScope] = useState("mine");
+  const [scope, setScope] = useState(() => (user?.is_super_admin ? "all" : "mine"));
+  const scopeInitializedRef = useRef(Boolean(user));
+  const [selectedMemberIds, setSelectedMemberIds] = useState(null); // null = all members
+  const [departmentFilter, setDepartmentFilter] = useState("All");
   const [activityTypeFilter, setActivityTypeFilter] = useState("All");
+  const [statusFilter, setStatusFilter] = useState("All");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [colorMode, setColorMode] = useState(() => (user?.is_super_admin ? "member" : "type"));
 
   // Data states
   const [backendEvents, setBackendEvents] = useState([]);
@@ -52,9 +64,21 @@ export default function CalendarPage() {
   const [lateRequests, setLateRequests] = useState([]);
   const [submittingTasks, setSubmittingTasks] = useState(false);
   const [submitTaskError, setSubmitTaskError] = useState("");
+  const [exporting, setExporting] = useState(false);
   const [meta, setMeta] = useState(null);
   const [dlg, setDlg] = useState(null);
   const pendingMutationsRef = useRef({});
+
+  // Ensure Super Admin defaults to All Team scope once user profile hydrates
+  useEffect(() => {
+    if (user && !scopeInitializedRef.current) {
+      scopeInitializedRef.current = true;
+      if (user.is_super_admin) {
+        setScope("all");
+        setColorMode("member");
+      }
+    }
+  }, [user]);
 
   useEffect(() => {
     if (searchParams.get("tab") === "approvals") setPageTab("approvals");
@@ -72,25 +96,75 @@ export default function CalendarPage() {
       .then((r) => setMeta(r.data))
       .catch(() => {
         setMeta({
-          types: ["Appointment", "Task", "Meeting", "Customer Meeting", "Sales Call", "Follow-up"],
+          types: ["Meeting", "Customer Meeting", "Sales Call", "Follow-up", "Task", "Appointment", "Project Deadline", "Reminder"],
           statuses: ["Planned", "Completed", "Cancelled"],
           people: [],
+          departments: [],
+          teams: [],
         });
       });
   }, []);
 
-  // Fetch events only when view, anchor, or scope changes
+  const people = useMemo(() => meta?.people || [], [meta]);
+  const departments = useMemo(() => meta?.departments || [], [meta]);
+  const fullView = Boolean(meta?.full_view || isSuperAdmin);
+  const memberColorMap = useMemo(() => buildMemberColorMap(people), [people]);
+
+  const effectiveQueryRange = useMemo(() => {
+    const [viewStart, viewEnd] = rangeFor(view, anchor);
+    if (view === "agenda" && dateFrom && dateTo && dateTo >= dateFrom) {
+      return [dateFrom, dateTo];
+    }
+    return [viewStart, viewEnd];
+  }, [view, anchor, dateFrom, dateTo]);
+
+  const exportRange = useMemo(() => {
+    if (dateFrom && dateTo && dateTo >= dateFrom) {
+      return [dateFrom, dateTo];
+    }
+    if (view === "month") {
+      return [monthStart(anchor), monthEnd(anchor)];
+    }
+    return rangeFor(view, anchor);
+  }, [view, anchor, dateFrom, dateTo]);
+
+  const buildFilterParams = useCallback(() => {
+    const params = { scope };
+    if ((scope === "all" || (fullView && scope === "team")) && selectedMemberIds !== null) {
+      params.user_ids = selectedMemberIds.length === 0 ? "__NONE__" : selectedMemberIds.join(",");
+    }
+    if (departmentFilter && departmentFilter !== "All") {
+      params.department = departmentFilter;
+    }
+    if (activityTypeFilter && activityTypeFilter !== "All") {
+      params.activity_type = activityTypeFilter;
+    }
+    if (statusFilter && statusFilter !== "All") {
+      params.status = statusFilter;
+    }
+    if (searchQuery.trim()) {
+      params.q = searchQuery.trim();
+    }
+    return params;
+  }, [scope, fullView, selectedMemberIds, departmentFilter, activityTypeFilter, statusFilter, searchQuery]);
+
+  // Fetch events when view, anchor, scope, or backend filters change
   const loadEvents = useCallback(() => {
-    const [start, end] = rangeFor(view, anchor);
+    const [start, end] = effectiveQueryRange;
+    const params = {
+      start,
+      end,
+      ...buildFilterParams(),
+    };
     api
-      .get("/calendar/events", { params: { start, end, scope } })
+      .get("/calendar/events", { params })
       .then((r) => {
         setBackendEvents(r.data || []);
       })
       .catch(() => {
         setBackendEvents([]);
       });
-  }, [view, anchor, scope]);
+  }, [effectiveQueryRange, buildFilterParams]);
 
   useEffect(() => {
     loadEvents();
@@ -99,22 +173,26 @@ export default function CalendarPage() {
   const loadSubmissions = useCallback(() => {
     api
       .get("/calendar/tasks/submissions", { params: { date: selectedDate } })
-      .then((r) => setSubmissionData({
-        latest: r.data?.latest || null,
-        history: r.data?.history || [],
-        report_state: r.data?.report_state || null,
-      }))
+      .then((r) =>
+        setSubmissionData({
+          latest: r.data?.latest || null,
+          history: r.data?.history || [],
+          report_state: r.data?.report_state || null,
+        })
+      )
       .catch(() => setSubmissionData({ latest: null, history: [], report_state: null }));
   }, [selectedDate]);
 
   const loadMissed = useCallback(() => {
     api
       .get("/calendar/missed-status", { params: { date: selectedDate } })
-      .then((r) => setMissedStatus({
-        missed_tasks: r.data?.missed_tasks || [],
-        approvals: r.data?.approvals || [],
-        report_state: r.data?.report_state || null,
-      }))
+      .then((r) =>
+        setMissedStatus({
+          missed_tasks: r.data?.missed_tasks || [],
+          approvals: r.data?.approvals || [],
+          report_state: r.data?.report_state || null,
+        })
+      )
       .catch(() => setMissedStatus({ missed_tasks: [], approvals: [], report_state: null }));
     api
       .get("/calendar/missed-approvals")
@@ -122,13 +200,14 @@ export default function CalendarPage() {
       .catch(() => setLateRequests([]));
   }, [selectedDate]);
 
-  const reportState = missedStatus.report_state || submissionData.report_state || {
-    activity_date: selectedDate,
-    status: "Draft",
-    editable: true,
-    can_submit: true,
-    can_request_approval: false,
-  };
+  const reportState = missedStatus.report_state ||
+    submissionData.report_state || {
+      activity_date: selectedDate,
+      status: "Draft",
+      editable: true,
+      can_submit: true,
+      can_request_approval: false,
+    };
 
   useEffect(() => {
     setSubmitTaskError("");
@@ -136,40 +215,78 @@ export default function CalendarPage() {
     loadMissed();
   }, [loadSubmissions, loadMissed]);
 
-  // Combine backend events + locally added tasks (memoized, no preloaded sample events)
+  // Combine backend events + locally added optimistic tasks
   const allEvents = useMemo(() => {
     const map = new Map();
-
-    // 1. Backend events (includes recurring Daily Sales Meet + saved employee activities)
     (backendEvents || []).forEach((e) => map.set(e.id, { ...e }));
-
-    // 2. Optimistic custom tasks created locally
     customTasks.forEach((e) => map.set(e.id, { ...e }));
-
     return Array.from(map.values());
   }, [backendEvents, customTasks]);
 
-  // Fast filtered events
+  // Client-side instant filtering layered cleanly over backend query
   const filteredEvents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const type = activityTypeFilter;
-
-    if (!q && type === "All") return allEvents;
+    const memberSet =
+      (scope === "all" || (fullView && scope === "team")) && selectedMemberIds !== null
+        ? new Set(selectedMemberIds)
+        : null;
 
     return allEvents.filter((e) => {
-      if (type !== "All" && e.activity_type !== type) return false;
+      if (memberSet !== null && !e.system) {
+        const matchOwner = memberSet.has(e.assigned_to);
+        const matchAttendee = (e.attendee_ids || []).some((id) => memberSet.has(id));
+        if (!matchOwner && !matchAttendee) return false;
+      }
+      if (memberSet !== null && memberSet.size === 0 && e.system) {
+        return false;
+      }
+      if (departmentFilter !== "All" && !e.system) {
+        if ((e.assigned_to_department || "") !== departmentFilter) return false;
+      }
+      if (activityTypeFilter !== "All" && e.activity_type !== activityTypeFilter) {
+        return false;
+      }
+      if (statusFilter !== "All" && !e.busy && e.status !== statusFilter) {
+        return false;
+      }
+      if (dateFrom && dateTo && dateTo >= dateFrom) {
+        const eStart = e.start_at ? keyOf(e.start_at) : e.calendar_date || "";
+        const eEnd = e.end_at ? keyOf(e.end_at) : eStart;
+        if (eEnd < dateFrom || eStart > dateTo) return false;
+      }
       if (q) {
-        const titleMatch = (e.title || "").toLowerCase().includes(q);
-        const typeMatch = (e.activity_type || "").toLowerCase().includes(q);
-        const notesMatch = (e.notes || "").toLowerCase().includes(q);
-        const locMatch = (e.location || "").toLowerCase().includes(q);
-        return titleMatch || typeMatch || notesMatch || locMatch;
+        if (e.busy) return false;
+        const hay = [
+          e.title,
+          e.activity_type,
+          e.notes,
+          e.outcome,
+          e.location,
+          e.assigned_to_name,
+          e.assigned_to_department,
+          e.status,
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [allEvents, activityTypeFilter, searchQuery]);
+  }, [
+    allEvents,
+    scope,
+    fullView,
+    selectedMemberIds,
+    departmentFilter,
+    activityTypeFilter,
+    statusFilter,
+    dateFrom,
+    dateTo,
+    searchQuery,
+  ]);
 
-  // High-performance O(1) day lookup mapping in IST timezone
+  // O(1) day lookup mapping in IST timezone
   const eventsByDay = useMemo(() => {
     const map = {};
     for (const e of filteredEvents) {
@@ -186,10 +303,12 @@ export default function CalendarPage() {
     return map;
   }, [filteredEvents]);
 
-  // Tasks for Action Checklist (right panel) — strictly scoped to selectedDate
+  // Tasks for Action Checklist (strictly scoped to logged-in user & selectedDate so daily report submission remains clean)
   const checklistTasks = useMemo(() => {
-    return filteredEvents
+    return allEvents
       .filter((e) => {
+        if (e.system || e.busy) return false;
+        if (user?.id && e.assigned_to && e.assigned_to !== user.id) return false;
         const isTask = e.activity_type === "Task" || (e.metric_target !== null && e.metric_target !== undefined);
         const eDate = e.calendar_date || keyOf(e.start_at);
         return isTask && eDate === selectedDate;
@@ -199,211 +318,212 @@ export default function CalendarPage() {
         if (a.status !== "Completed" && b.status === "Completed") return -1;
         return (a.start_at || "").localeCompare(b.start_at || "");
       });
-  }, [filteredEvents, selectedDate]);
+  }, [allEvents, selectedDate, user]);
 
-  // Persisted checkbox toggle (respects 11 PM IST lock & flushes in-flight additions)
-  const handleToggleComplete = useCallback(async (taskId, nextStatus) => {
-    if (reportState?.editable === false) {
-      toast.error(`Cannot modify tasks for ${selectedDate} (${reportState.status}).`);
-      return;
-    }
-    const updater = (prev) =>
-      prev.map((item) => (item.id === taskId ? { ...item, status: nextStatus } : item));
-
-    setBackendEvents(updater);
-    setCustomTasks(updater);
-
-    const sid = String(taskId);
-    if (sid.startsWith("task-")) {
-      pendingMutationsRef.current[sid] = {
-        ...(pendingMutationsRef.current[sid] || {}),
-        status: nextStatus,
-      };
-      toast.success(nextStatus === "Completed" ? "Marked completed" : "Marked open");
-      return;
-    }
-    if (/^(proto-|rel-)/.test(sid)) return;
-
-    try {
-      const r = await api.patch(`/calendar/events/${taskId}/task-progress`, { status: nextStatus });
-      if (r.data?.id) {
-        setBackendEvents((prev) => prev.map((it) => (it.id === taskId ? r.data : it)));
+  // Checkbox toggle (11 PM IST lock preserved)
+  const handleToggleComplete = useCallback(
+    async (taskId, nextStatus) => {
+      if (reportState?.editable === false) {
+        toast.error(`Cannot modify tasks for ${selectedDate} (${reportState.status}).`);
+        return;
       }
-      toast.success(nextStatus === "Completed" ? "Marked completed" : "Marked open");
-    } catch (e) {
-      toast.error(errMsg(e));
-      loadEvents();
-      loadMissed();
-    }
-  }, [reportState, selectedDate, loadEvents, loadMissed]);
+      const updater = (prev) => prev.map((item) => (item.id === taskId ? { ...item, status: nextStatus } : item));
+      setBackendEvents(updater);
+      setCustomTasks(updater);
 
-  // Persisted metric update
-  const handleUpdateMetric = useCallback(async (taskId, currentVal, targetVal) => {
-    if (reportState?.editable === false) {
-      toast.error(`Cannot update metrics for ${selectedDate} (${reportState.status}).`);
-      return;
-    }
-    const isNowCompleted = targetVal ? currentVal >= targetVal : false;
-    const updater = (prev) =>
-      prev.map((item) =>
-        item.id === taskId
-          ? {
-              ...item,
-              metric_current: currentVal,
-              status: isNowCompleted ? "Completed" : item.status,
-            }
-          : item
-      );
-
-    setBackendEvents(updater);
-    setCustomTasks(updater);
-
-    const sid = String(taskId);
-    const body = {
-      metric_current: currentVal,
-      ...(isNowCompleted ? { status: "Completed" } : {}),
-    };
-    if (sid.startsWith("task-")) {
-      pendingMutationsRef.current[sid] = {
-        ...(pendingMutationsRef.current[sid] || {}),
-        ...body,
-      };
-      return;
-    }
-    if (/^(proto-|rel-)/.test(sid)) return;
-
-    try {
-      const r = await api.patch(`/calendar/events/${taskId}/task-progress`, body);
-      if (r.data?.id) {
-        setBackendEvents((prev) => prev.map((it) => (it.id === taskId ? r.data : it)));
+      const sid = String(taskId);
+      if (sid.startsWith("task-")) {
+        pendingMutationsRef.current[sid] = { ...(pendingMutationsRef.current[sid] || {}), status: nextStatus };
+        toast.success(nextStatus === "Completed" ? "Marked completed" : "Marked open");
+        return;
       }
-    } catch (e) {
-      toast.error(errMsg(e));
-      loadEvents();
-      loadMissed();
-    }
-  }, [reportState, selectedDate, loadEvents, loadMissed]);
+      if (/^(proto-|rel-)/.test(sid)) return;
 
-  // Persist new checklist task to backend and flush any queued checkbox/metric toggles
-  const handleAddChecklistTask = useCallback(async (taskData) => {
-    const dueDate = taskData.due_date || selectedDate;
-    const dueTime = taskData.due_time || "";
-    const endDate = dueDate >= selectedDate ? dueDate : selectedDate;
-    const tempId = `task-${Date.now()}`;
-    const newTask = {
-      id: tempId,
-      title: taskData.title,
-      activity_type: "Task",
-      priority: taskData.priority || "High",
-      calendar_date: selectedDate,
-      due_date: dueDate,
-      due_time: dueTime,
-      timeframe: taskData.timeframe || (dueTime ? `${dueDate} ${dueTime}` : ""),
-      metric_target: taskData.metric_target,
-      metric_current: taskData.metric_current,
-      target_note: taskData.target_note || null,
-      notes: taskData.notes || taskData.target_note || "",
-      start_at: `${selectedDate}T${dueTime || "17:00"}:00+05:30`,
-      end_at: `${endDate}T${dueTime || "17:00"}:00+05:30`,
-      all_day: false,
-      status: "Planned",
-      visibility: "PRIVATE",
-    };
-
-    setCustomTasks((prev) => [newTask, ...prev]);
-    try {
-      const r = await api.post("/calendar/events", newTask);
-      if (r.data?.id) {
-        let saved = r.data;
-        const pending = pendingMutationsRef.current[tempId];
-        delete pendingMutationsRef.current[tempId];
-        if (pending && (pending.status || pending.metric_current !== undefined)) {
-          try {
-            const pRes = await api.patch(`/calendar/events/${saved.id}/task-progress`, pending);
-            if (pRes.data?.id) saved = pRes.data;
-          } catch {}
+      try {
+        const r = await api.patch(`/calendar/events/${taskId}/task-progress`, { status: nextStatus });
+        if (r.data?.id) {
+          setBackendEvents((prev) => prev.map((it) => (it.id === taskId ? r.data : it)));
         }
-        setCustomTasks((prev) => prev.filter((x) => x.id !== tempId));
-        setBackendEvents((prev) => [saved, ...prev]);
+        toast.success(nextStatus === "Completed" ? "Marked completed" : "Marked open");
+      } catch (e) {
+        toast.error(errMsg(e));
+        loadEvents();
         loadMissed();
       }
-    } catch (e) {
-      delete pendingMutationsRef.current[tempId];
-      setCustomTasks((prev) => prev.filter((x) => x.id !== tempId));
-      toast.error(errMsg(e));
-      loadMissed();
-    }
-  }, [selectedDate, loadMissed]);
+    },
+    [reportState, selectedDate, loadEvents, loadMissed]
+  );
 
-  const handleSubmitTaskProgress = useCallback(async (tasksPayload) => {
-    setSubmittingTasks(true);
-    setSubmitTaskError("");
-    try {
-      const r = await api.post("/calendar/tasks/submit", {
-        date: selectedDate,
-        tasks: tasksPayload,
-      });
-      setSubmissionData({
-        latest: r.data.latest,
-        history: r.data.history || [],
-        report_state: r.data.report_state || null,
-      });
-      toast.success(
-        `${r.data.report_state?.status || "Submitted"}: ${r.data.latest.completed_tasks}/${r.data.latest.total_tasks} tasks (${r.data.latest.completion_pct}%)`
-      );
-      loadEvents();
-      loadMissed();
-    } catch (e) {
-      const msg = errMsg(e);
-      setSubmitTaskError(msg);
-      toast.error(msg);
-      loadMissed();
-    } finally {
-      setSubmittingTasks(false);
-    }
-  }, [selectedDate, loadEvents, loadMissed]);
+  // Metric update
+  const handleUpdateMetric = useCallback(
+    async (taskId, currentVal, targetVal) => {
+      if (reportState?.editable === false) {
+        toast.error(`Cannot update metrics for ${selectedDate} (${reportState.status}).`);
+        return;
+      }
+      const isNowCompleted = targetVal ? currentVal >= targetVal : false;
+      const updater = (prev) =>
+        prev.map((item) =>
+          item.id === taskId
+            ? { ...item, metric_current: currentVal, status: isNowCompleted ? "Completed" : item.status }
+            : item
+        );
+      setBackendEvents(updater);
+      setCustomTasks(updater);
 
-  const handleRequestLateApproval = useCallback(async (task, details, reason) => {
-    const cleanDetails = (details || task?.title || `Daily activity report for ${selectedDate}`).trim();
-    const cleanReason = (reason || "").trim();
-    if (cleanReason.length < 3) {
-      toast.error("Please provide a reason of at least 3 characters.");
-      return false;
-    }
-    try {
-      await api.post("/calendar/missed-approvals", {
-        task_id: task?.id || null,
-        activity_date: selectedDate,
-        activity_details: cleanDetails,
-        timeframe: task?.timeframe || `${selectedDate} 23:00`,
-        reason: cleanReason,
-      });
-      toast.success("Late approval request sent to Manoj Mohan & Kiran Kulkarni");
-      loadSubmissions();
-      loadMissed();
-      return true;
-    } catch (e) {
-      toast.error(errMsg(e));
-      return false;
-    }
-  }, [selectedDate, loadSubmissions, loadMissed]);
+      const sid = String(taskId);
+      const body = { metric_current: currentVal, ...(isNowCompleted ? { status: "Completed" } : {}) };
+      if (sid.startsWith("task-")) {
+        pendingMutationsRef.current[sid] = { ...(pendingMutationsRef.current[sid] || {}), ...body };
+        return;
+      }
+      if (/^(proto-|rel-)/.test(sid)) return;
 
-  // Fast date selection
+      try {
+        const r = await api.patch(`/calendar/events/${taskId}/task-progress`, body);
+        if (r.data?.id) {
+          setBackendEvents((prev) => prev.map((it) => (it.id === taskId ? r.data : it)));
+        }
+      } catch (e) {
+        toast.error(errMsg(e));
+        loadEvents();
+        loadMissed();
+      }
+    },
+    [reportState, selectedDate, loadEvents, loadMissed]
+  );
+
+  // Add checklist task
+  const handleAddChecklistTask = useCallback(
+    async (taskData) => {
+      const dueDate = taskData.due_date || selectedDate;
+      const dueTime = taskData.due_time || "";
+      const endDate = dueDate >= selectedDate ? dueDate : selectedDate;
+      const tempId = `task-${Date.now()}`;
+      const newTask = {
+        id: tempId,
+        title: taskData.title,
+        activity_type: "Task",
+        priority: taskData.priority || "High",
+        calendar_date: selectedDate,
+        due_date: dueDate,
+        due_time: dueTime,
+        timeframe: taskData.timeframe || (dueTime ? `${dueDate} ${dueTime}` : ""),
+        metric_target: taskData.metric_target,
+        metric_current: taskData.metric_current,
+        target_note: taskData.target_note || null,
+        notes: taskData.notes || taskData.target_note || "",
+        start_at: `${selectedDate}T${dueTime || "17:00"}:00+05:30`,
+        end_at: `${endDate}T${dueTime || "17:00"}:00+05:30`,
+        all_day: false,
+        status: "Planned",
+        visibility: "PRIVATE",
+        assigned_to: user?.id,
+      };
+
+      setCustomTasks((prev) => [newTask, ...prev]);
+      try {
+        const r = await api.post("/calendar/events", newTask);
+        if (r.data?.id) {
+          let saved = r.data;
+          const pending = pendingMutationsRef.current[tempId];
+          delete pendingMutationsRef.current[tempId];
+          if (pending && (pending.status || pending.metric_current !== undefined)) {
+            try {
+              const pRes = await api.patch(`/calendar/events/${saved.id}/task-progress`, pending);
+              if (pRes.data?.id) saved = pRes.data;
+            } catch {}
+          }
+          setCustomTasks((prev) => prev.filter((x) => x.id !== tempId));
+          setBackendEvents((prev) => [saved, ...prev]);
+          loadMissed();
+        }
+      } catch (e) {
+        delete pendingMutationsRef.current[tempId];
+        setCustomTasks((prev) => prev.filter((x) => x.id !== tempId));
+        toast.error(errMsg(e));
+        loadMissed();
+      }
+    },
+    [selectedDate, loadMissed, user]
+  );
+
+  const handleSubmitTaskProgress = useCallback(
+    async (tasksPayload) => {
+      setSubmittingTasks(true);
+      setSubmitTaskError("");
+      try {
+        const r = await api.post("/calendar/tasks/submit", { date: selectedDate, tasks: tasksPayload });
+        setSubmissionData({
+          latest: r.data.latest,
+          history: r.data.history || [],
+          report_state: r.data.report_state || null,
+        });
+        toast.success(
+          `${r.data.report_state?.status || "Submitted"}: ${r.data.latest.completed_tasks}/${r.data.latest.total_tasks} tasks (${r.data.latest.completion_pct}%)`
+        );
+        loadEvents();
+        loadMissed();
+      } catch (e) {
+        const msg = errMsg(e);
+        setSubmitTaskError(msg);
+        toast.error(msg);
+        loadMissed();
+      } finally {
+        setSubmittingTasks(false);
+      }
+    },
+    [selectedDate, loadEvents, loadMissed]
+  );
+
+  const handleRequestLateApproval = useCallback(
+    async (task, details, reason) => {
+      const cleanDetails = (details || task?.title || `Daily activity report for ${selectedDate}`).trim();
+      const cleanReason = (reason || "").trim();
+      if (cleanReason.length < 3) {
+        toast.error("Please provide a reason of at least 3 characters.");
+        return false;
+      }
+      try {
+        await api.post("/calendar/missed-approvals", {
+          task_id: task?.id || null,
+          activity_date: selectedDate,
+          activity_details: cleanDetails,
+          timeframe: task?.timeframe || `${selectedDate} 23:00`,
+          reason: cleanReason,
+        });
+        toast.success("Late approval request sent to Manoj Mohan & Kiran Kulkarni");
+        loadSubmissions();
+        loadMissed();
+        return true;
+      } catch (e) {
+        toast.error(errMsg(e));
+        return false;
+      }
+    },
+    [selectedDate, loadSubmissions, loadMissed]
+  );
+
+  // Navigation & Mini-calendar selection (retains active filters & syncs anchor)
   const handleSelectDate = useCallback((dateKey) => {
     setSelectedDate(dateKey);
+    setAnchor(dateKey);
+    setMobileSidebarOpen(false);
   }, []);
 
-  // Stepping
-  const handleStep = useCallback((direction) => {
-    const nextAnchor = step(view, anchor, direction);
-    setAnchor(nextAnchor);
-    if (view === "month") {
-      const dayNumStr = selectedDate.slice(8);
-      setSelectedDate(`${nextAnchor.slice(0, 7)}-${dayNumStr}`);
-    } else {
-      setSelectedDate(nextAnchor);
-    }
-  }, [view, anchor, selectedDate]);
+  const handleStep = useCallback(
+    (direction) => {
+      const nextAnchor = step(view, anchor, direction);
+      setAnchor(nextAnchor);
+      if (view === "month") {
+        const dayNumStr = selectedDate.slice(8);
+        setSelectedDate(`${nextAnchor.slice(0, 7)}-${dayNumStr}`);
+      } else {
+        setSelectedDate(nextAnchor);
+      }
+    },
+    [view, anchor, selectedDate]
+  );
 
   const handleToday = useCallback(() => {
     const t = todayKey();
@@ -411,248 +531,414 @@ export default function CalendarPage() {
     setSelectedDate(t);
   }, []);
 
+  // Member selection controls
+  const handleToggleMember = useCallback(
+    (uid) => {
+      const allIds = people.map((p) => p.id);
+      setSelectedMemberIds((prev) => {
+        const current = prev === null ? allIds : prev;
+        const exists = current.includes(uid);
+        const next = exists ? current.filter((x) => x !== uid) : [...current, uid];
+        return next.length === allIds.length ? null : next;
+      });
+    },
+    [people]
+  );
+
+  const handleSelectAllMembers = useCallback(() => setSelectedMemberIds(null), []);
+  const handleClearAllMembers = useCallback(() => setSelectedMemberIds([]), []);
+  const handleSelectOnlyMember = useCallback((uid) => setSelectedMemberIds([uid]), []);
+
+  const handleDateRangeChange = useCallback((fromVal, toVal) => {
+    setDateFrom(fromVal);
+    setDateTo(toVal);
+    if (fromVal && (!toVal || toVal >= fromVal)) {
+      setAnchor(fromVal);
+      setSelectedDate(fromVal);
+    }
+  }, []);
+
+  const handleResetFilters = useCallback(() => {
+    setSearchQuery("");
+    setSelectedMemberIds(null);
+    setDepartmentFilter("All");
+    setActivityTypeFilter("All");
+    setStatusFilter("All");
+    setDateFrom("");
+    setDateTo("");
+  }, []);
+
+  const hasActiveFilters = Boolean(
+    searchQuery.trim() ||
+      selectedMemberIds !== null ||
+      departmentFilter !== "All" ||
+      activityTypeFilter !== "All" ||
+      statusFilter !== "All" ||
+      dateFrom ||
+      dateTo
+  );
+
+  // Export handler (Super Admin only)
+  const handleExport = useCallback(
+    async (format) => {
+      if (!isSuperAdmin) return;
+      const [start, end] = exportRange;
+      setExporting(true);
+      try {
+        const params = {
+          start,
+          end,
+          format,
+          ...buildFilterParams(),
+        };
+        const r = await api.get("/calendar/export", { params, responseType: "blob" });
+        const blobUrl = URL.createObjectURL(r.data);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = `TaskBoard_Calendar_${start}_to_${end}.${format}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(blobUrl);
+        toast.success(`Downloaded ${a.download}`);
+      } catch (e) {
+        toast.error(errMsg(e));
+      } finally {
+        setExporting(false);
+      }
+    },
+    [isSuperAdmin, exportRange, buildFilterParams]
+  );
+
+  const handleToggleSidebar = useCallback(() => {
+    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+      setMobileSidebarOpen((v) => !v);
+    } else {
+      setSidebarOpen((v) => !v);
+    }
+  }, []);
+
+  const showOwner = scope === "all" || scope === "team";
+  const pendingApprovalsCount = lateRequests.filter((r) => r.status === "PENDING").length;
+
+  const sidebarProps = {
+    anchor,
+    selectedDate,
+    eventsByDay,
+    onSelectDate: handleSelectDate,
+    onNewActivity: () => setDlg({ day: selectedDate, hour: 10 }),
+    isSuperAdmin,
+    fullView,
+    scope,
+    onScopeChange: (val) => {
+      setScope(val);
+      setColorMode(val === "all" || val === "team" ? "member" : "type");
+    },
+    people,
+    departments,
+    selectedMemberIds,
+    onToggleMember: handleToggleMember,
+    onSelectAllMembers: handleSelectAllMembers,
+    onClearAllMembers: handleClearAllMembers,
+    onSelectOnlyMember: handleSelectOnlyMember,
+    memberColorMap,
+    colorMode,
+    onColorModeChange: setColorMode,
+    departmentFilter,
+    onDepartmentChange: setDepartmentFilter,
+    activityTypeFilter,
+    onActivityTypeChange: setActivityTypeFilter,
+    statusFilter,
+    onStatusChange: setStatusFilter,
+    dateFrom,
+    dateTo,
+    onDateRangeChange: handleDateRangeChange,
+    onResetFilters: handleResetFilters,
+    hasActiveFilters,
+    metaTypes: meta?.types,
+  };
+
   const sharedViewProps = {
     anchor,
+    selectedDate,
+    onSelectDate: handleSelectDate,
     events: filteredEvents,
     onOpen: (e) => setDlg({ event: e }),
     onNew: (day, hour) => setDlg({ day: day || selectedDate, hour: hour || 10 }),
+    colorMode,
+    memberColorMap,
+    showOwner,
   };
 
+  // Active filter chips for clarity
+  const activeChips = useMemo(() => {
+    const chips = [];
+    if (selectedMemberIds !== null) {
+      const names = selectedMemberIds
+        .map((id) => people.find((p) => p.id === id)?.name)
+        .filter(Boolean);
+      chips.push({
+        key: "members",
+        label:
+          selectedMemberIds.length === 0
+            ? "Employees: None selected"
+            : names.length <= 2
+            ? `Employee: ${names.join(", ")}`
+            : `Employees: ${names.length} selected`,
+        onRemove: () => setSelectedMemberIds(null),
+      });
+    }
+    if (departmentFilter !== "All") {
+      chips.push({
+        key: "dept",
+        label: `Department: ${departmentFilter}`,
+        onRemove: () => setDepartmentFilter("All"),
+      });
+    }
+    if (activityTypeFilter !== "All") {
+      chips.push({
+        key: "type",
+        label: `Type: ${activityTypeFilter}`,
+        onRemove: () => setActivityTypeFilter("All"),
+      });
+    }
+    if (statusFilter !== "All") {
+      chips.push({
+        key: "status",
+        label: `Status: ${statusFilter}`,
+        onRemove: () => setStatusFilter("All"),
+      });
+    }
+    if (dateFrom || dateTo) {
+      chips.push({
+        key: "dates",
+        label: `Range: ${dateFrom || "…"} to ${dateTo || "…"}`,
+        onRemove: () => {
+          setDateFrom("");
+          setDateTo("");
+        },
+      });
+    }
+    if (searchQuery.trim()) {
+      chips.push({
+        key: "q",
+        label: `Search: "${searchQuery.trim()}"`,
+        onRemove: () => setSearchQuery(""),
+      });
+    }
+    return chips;
+  }, [selectedMemberIds, people, departmentFilter, activityTypeFilter, statusFilter, dateFrom, dateTo, searchQuery]);
+
   return (
-    <div className="space-y-5" data-testid="calendar-page">
-      {/* ────────────────── STANDARDIZED PAGE HEADER ────────────────── */}
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-        <div>
-          <h1 className="text-xl sm:text-2xl lg:text-3xl font-extrabold tracking-tight bg-gradient-to-r from-[#262262] via-[#264494] to-[#4F46E5] bg-clip-text text-transparent">
-            Calendar &amp; Activities
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-500 mt-1 font-medium">
-            Meetings, appointments, customer calls, follow-ups, and action checklists.
-          </p>
-        </div>
-        <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
-          {(canApproveMissedCalendar(user) || lateRequests.length > 0) && (
-            <div className="inline-flex rounded-xl border border-slate-200 bg-white p-0.5 shadow-xs">
-              <button
-                type="button"
-                onClick={() => setPageTab("calendar")}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                  pageTab === "calendar"
-                    ? "bg-[#262262] text-white shadow-xs"
-                    : "text-slate-600 hover:bg-slate-50"
-                }`}
-                data-testid="cal-tab-calendar"
-              >
-                Calendar
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPageTab("approvals");
-                  loadMissed();
-                }}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer inline-flex items-center gap-1.5 ${
-                  pageTab === "approvals"
-                    ? "bg-[#262262] text-white shadow-xs"
-                    : "text-slate-600 hover:bg-slate-50"
-                }`}
-                data-testid="cal-tab-approvals"
-              >
-                <ShieldAlert size={13} />
-                <span>Late Approvals</span>
-                {lateRequests.filter((r) => r.status === "PENDING").length > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-500 text-white">
-                    {lateRequests.filter((r) => r.status === "PENDING").length}
-                  </span>
-                )}
-              </button>
-            </div>
-          )}
-          <button
-            onClick={() => setDlg({ day: selectedDate, hour: 10 })}
-            className="fe-btn-primary shrink-0"
-            data-testid="cal-new"
-          >
-            <Plus size={16} />
-            <span>New activity</span>
-          </button>
-        </div>
-      </div>
+    <div className="space-y-3" data-testid="calendar-page">
+      {/* ────────────────── GOOGLE CALENDAR-STYLE TOP TOOLBAR ────────────────── */}
+      <CalendarToolbar
+        view={view}
+        onViewChange={setView}
+        anchor={anchor}
+        onStep={handleStep}
+        onToday={handleToday}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={handleToggleSidebar}
+        rightPanelOpen={rightPanelOpen}
+        onToggleRightPanel={() => setRightPanelOpen((v) => !v)}
+        checklistCount={checklistTasks.length}
+        isSuperAdmin={isSuperAdmin}
+        onExport={handleExport}
+        exporting={exporting}
+        exportRangeLabel={`${exportRange[0]} to ${exportRange[1]}`}
+        showApprovalsTab={canApproveMissedCalendar(user) || lateRequests.length > 0}
+        pageTab={pageTab}
+        onTabChange={(t) => {
+          setPageTab(t);
+          if (t === "approvals") loadMissed();
+        }}
+        pendingApprovalsCount={pendingApprovalsCount}
+      />
 
       {pageTab === "approvals" ? (
         <MissedApprovalsPanel requests={lateRequests} onReload={loadMissed} />
       ) : (
         <>
-
-      {/* ────────────────── STANDARDIZED TOP CONTROLS & NAVIGATION BAR ────────────────── */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200/80 shadow-xs">
-        {/* Left: Search input */}
-        <div className="w-full lg:w-80 relative">
-          <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            placeholder="Search activities, people, leads..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-9 pr-7 py-1.5 rounded-xl text-xs sm:text-sm border border-slate-200 bg-slate-50/70 focus:bg-white focus:border-[#007AFF] outline-none transition-all"
-            data-testid="cal-search-input"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => setSearchQuery("")}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-slate-400 hover:text-slate-600"
+          {/* Active Filter Chips Bar */}
+          {activeChips.length > 0 && (
+            <div
+              className="flex flex-wrap items-center gap-1.5 px-3 py-2 bg-white rounded-xl border border-slate-200/80 shadow-2xs"
+              data-testid="cal-active-filters"
             >
-              ×
-            </button>
-          )}
-        </div>
-
-        {/* Right: Scope, Category, Google Calendar View, Stepper */}
-        <div className="flex flex-wrap items-center gap-2.5 justify-between lg:justify-end">
-          {/* Scope Dropdown */}
-          <select
-            value={scope}
-            onChange={(e) => setScope(e.target.value)}
-            className="fe-input py-1.5 text-xs sm:text-sm w-auto"
-            data-testid="cal-scope-select"
-          >
-            <option value="mine">Individual Employee</option>
-            <option value="team">Department / Team</option>
-          </select>
-
-          {/* Activity Category Filter */}
-          <select
-            value={activityTypeFilter}
-            onChange={(e) => setActivityTypeFilter(e.target.value)}
-            className="fe-input py-1.5 text-xs sm:text-sm w-auto"
-            data-testid="cal-type-select"
-          >
-            <option value="All">All Types</option>
-            <option value="Appointment">Appointments</option>
-            <option value="Task">Tasks</option>
-            <option value="Follow-up">Follow-ups</option>
-            <option value="Customer Meeting">Customer Meets</option>
-            <option value="Sales Call">Sales Calls</option>
-            <option value="Meeting">Meetings</option>
-          </select>
-
-          {/* Google Calendar View Switcher (iOS Segmented Control) */}
-          <div
-            className="p-1 bg-slate-200/60 backdrop-blur-md rounded-2xl inline-flex gap-1 border border-slate-200/80 shadow-inner"
-            data-testid="cal-views"
-          >
-            {GOOGLE_VIEWS.map((v) => (
+              <span className="text-[11px] font-semibold text-slate-500 mr-1">Active filters:</span>
+              {activeChips.map((c) => (
+                <span
+                  key={c.key}
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-[#1A73E8] border border-blue-200/80"
+                >
+                  {c.label}
+                  <button
+                    type="button"
+                    onClick={c.onRemove}
+                    className="hover:text-slate-900 cursor-pointer"
+                    aria-label={`Remove ${c.label}`}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
               <button
-                key={v}
-                onClick={() => setView(v)}
-                className={`px-3 py-1 text-xs font-semibold rounded-xl capitalize transition-all duration-200 shrink-0 whitespace-nowrap active:scale-95 ${
-                  view === v
-                    ? "bg-white text-[#262262] shadow-sm font-bold"
-                    : "text-slate-600 hover:text-slate-900 hover:bg-white/40"
-                }`}
-                data-testid={`cal-view-${v}`}
+                type="button"
+                onClick={handleResetFilters}
+                className="ml-auto text-[11px] font-semibold text-slate-500 hover:text-[#262262] underline cursor-pointer"
               >
-                {v}
-              </button>
-            ))}
-          </div>
-
-          {/* Stepper Navigation: Today, <, >, Month/Year Title */}
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={handleToday}
-              className="fe-btn-secondary text-xs px-3 py-1.5"
-              data-testid="cal-today-btn"
-            >
-              Today
-            </button>
-            <div className="flex items-center border border-slate-200 rounded-xl overflow-hidden bg-white shadow-2xs">
-              <button
-                onClick={() => handleStep(-1)}
-                className="p-1.5 hover:bg-slate-50 text-slate-600"
-                title="Previous"
-                data-testid="cal-prev"
-              >
-                <ChevronLeft size={16} />
-              </button>
-              <button
-                onClick={() => handleStep(1)}
-                className="p-1.5 border-l border-slate-200 hover:bg-slate-50 text-slate-600"
-                title="Next"
-                data-testid="cal-next"
-              >
-                <ChevronRight size={16} />
+                Reset all
               </button>
             </div>
-            <span className="text-xs sm:text-sm font-bold text-[#262262] ml-1 whitespace-nowrap">
-              {title(view, anchor)}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* ────────────────── MAIN 2-COLUMN LAYOUT ────────────────── */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* ── LEFT COLUMN (~74% width: Month Grid + Day Agenda Timeline) ── */}
-        <div className="lg:col-span-8 xl:col-span-9 space-y-5">
-          {view === "month" && (
-            <>
-              {/* 1. Month Calendar Grid (Top) */}
-              <MonthGrid
-                anchor={anchor}
-                selectedDate={selectedDate}
-                onSelectDate={handleSelectDate}
-                eventsByDay={eventsByDay}
-                onOpenEvent={(e) => setDlg({ event: e })}
-                onNewEvent={(day, hour) => setDlg({ day, hour })}
-              />
-
-              {/* 2. Selected Day Agenda Timeline (Bottom) */}
-              <DayAgendaTimeline
-                selectedDate={selectedDate}
-                events={filteredEvents}
-                onOpenEvent={(e) => setDlg({ event: e })}
-                onNewEvent={(day, hour) => setDlg({ day, hour })}
-              />
-            </>
           )}
 
-          {view === "week" && <WeekView {...sharedViewProps} />}
-          {view === "day" && <DayView {...sharedViewProps} />}
-          {view === "agenda" && <AgendaView {...sharedViewProps} />}
-          {view === "year" && (
-            <YearView
-              {...sharedViewProps}
-              onPick={(k) => {
-                setAnchor(k);
-                setSelectedDate(k);
-                setView("day");
-              }}
-            />
-          )}
-        </div>
+          {/* ────────────────── 3-AREA GOOGLE CALENDAR WORKSPACE ────────────────── */}
+          <div className="flex items-start gap-4">
+            {/* Desktop Left Navigation Rail */}
+            {sidebarOpen && (
+              <div className="hidden lg:block w-64 shrink-0">
+                <CalendarSidebar {...sidebarProps} />
+              </div>
+            )}
 
-        {/* ── RIGHT COLUMN (~26% width: Tasks & Action Checklist) ── */}
-        <div className="lg:col-span-4 xl:col-span-3">
-          <div className="sticky top-20">
-            <ActionChecklist
-              tasks={checklistTasks}
-              selectedDate={selectedDate}
-              submissionData={submissionData}
-              reportState={reportState}
-              missedTasks={missedStatus.missed_tasks}
-              lateApprovals={missedStatus.approvals}
-              submitting={submittingTasks}
-              submitError={submitTaskError}
-              onToggleComplete={handleToggleComplete}
-              onUpdateMetric={handleUpdateMetric}
-              onAddTask={handleAddChecklistTask}
-              onSubmitProgress={handleSubmitTaskProgress}
-              onRequestLateApproval={handleRequestLateApproval}
-            />
+            {/* Mobile Left Sidebar Drawer */}
+            {mobileSidebarOpen && (
+              <div className="fixed inset-0 z-50 lg:hidden flex">
+                <div
+                  className="fixed inset-0 bg-slate-900/40 backdrop-blur-[1px]"
+                  onClick={() => setMobileSidebarOpen(false)}
+                />
+                <div className="relative w-72 max-w-[85vw] bg-[#F4F6F9] h-full overflow-y-auto p-3 z-10 shadow-2xl fe-scroll">
+                  <div className="flex items-center justify-between mb-2 pb-2 border-b border-slate-200">
+                    <span className="text-xs font-bold text-[#262262]">Calendar Controls</span>
+                    <button
+                      type="button"
+                      onClick={() => setMobileSidebarOpen(false)}
+                      className="p-1 rounded-full hover:bg-slate-200 text-slate-600"
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                  <CalendarSidebar {...sidebarProps} />
+                </div>
+              </div>
+            )}
+
+            {/* Main Calendar Canvas */}
+            <div className="flex-1 min-w-0">
+              {view === "month" && (
+                <MonthGrid
+                  anchor={anchor}
+                  selectedDate={selectedDate}
+                  onSelectDate={handleSelectDate}
+                  eventsByDay={eventsByDay}
+                  onOpenEvent={(e) => setDlg({ event: e })}
+                  onNewEvent={(day, hour) => setDlg({ day, hour })}
+                  colorMode={colorMode}
+                  memberColorMap={memberColorMap}
+                  showOwner={showOwner}
+                />
+              )}
+
+              {view === "week" && <WeekView {...sharedViewProps} />}
+              {view === "day" && <DayView {...sharedViewProps} />}
+              {view === "agenda" && (
+                <AgendaView {...sharedViewProps} dateFrom={dateFrom} dateTo={dateTo} />
+              )}
+              {view === "year" && (
+                <YearView
+                  {...sharedViewProps}
+                  onPick={(k) => {
+                    setAnchor(k);
+                    setSelectedDate(k);
+                    setView("day");
+                  }}
+                />
+              )}
+            </div>
+
+            {/* Optional Collapsible Right Utility Panel */}
+            {rightPanelOpen && (
+              <div className="hidden md:block w-80 xl:w-[330px] shrink-0 space-y-2.5" data-testid="calendar-right-panel">
+                {/* Compact Tab Toggle between Tasks Checklist & Day Schedule */}
+                <div className="bg-white rounded-xl border border-slate-200/80 p-1 grid grid-cols-2 gap-1 shadow-2xs">
+                  <button
+                    type="button"
+                    onClick={() => setRightPanelTab("checklist")}
+                    className={`py-1.5 px-2 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      rightPanelTab === "checklist"
+                        ? "bg-[#262262] text-white shadow-2xs"
+                        : "text-slate-600 hover:bg-slate-50"
+                    }`}
+                  >
+                    <CheckSquare size={13} />
+                    <span>Tasks ({checklistTasks.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightPanelTab("schedule")}
+                    className={`py-1.5 px-2 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                      rightPanelTab === "schedule"
+                        ? "bg-[#262262] text-white shadow-2xs"
+                        : "text-slate-600 hover:bg-slate-50"
+                    }`}
+                  >
+                    <Clock size={13} />
+                    <span>Day Schedule</span>
+                  </button>
+                </div>
+
+                {rightPanelTab === "checklist" ? (
+                  <ActionChecklist
+                    tasks={checklistTasks}
+                    selectedDate={selectedDate}
+                    submissionData={submissionData}
+                    reportState={reportState}
+                    missedTasks={missedStatus.missed_tasks}
+                    lateApprovals={missedStatus.approvals}
+                    submitting={submittingTasks}
+                    submitError={submitTaskError}
+                    onToggleComplete={handleToggleComplete}
+                    onUpdateMetric={handleUpdateMetric}
+                    onAddTask={handleAddChecklistTask}
+                    onSubmitProgress={handleSubmitTaskProgress}
+                    onRequestLateApproval={handleRequestLateApproval}
+                  />
+                ) : (
+                  <DayAgendaTimeline
+                    selectedDate={selectedDate}
+                    events={filteredEvents}
+                    onOpenEvent={(e) => setDlg({ event: e })}
+                    onNewEvent={(day, hour) => setDlg({ day, hour })}
+                  />
+                )}
+              </div>
+            )}
           </div>
-        </div>
-      </div>
+
+          {/* Mobile / Small-Screen Action Checklist below calendar when utility panel is open */}
+          {rightPanelOpen && (
+            <div className="md:hidden">
+              <ActionChecklist
+                tasks={checklistTasks}
+                selectedDate={selectedDate}
+                submissionData={submissionData}
+                reportState={reportState}
+                missedTasks={missedStatus.missed_tasks}
+                lateApprovals={missedStatus.approvals}
+                submitting={submittingTasks}
+                submitError={submitTaskError}
+                onToggleComplete={handleToggleComplete}
+                onUpdateMetric={handleUpdateMetric}
+                onAddTask={handleAddChecklistTask}
+                onSubmitProgress={handleSubmitTaskProgress}
+                onRequestLateApproval={handleRequestLateApproval}
+              />
+            </div>
+          )}
         </>
       )}
 

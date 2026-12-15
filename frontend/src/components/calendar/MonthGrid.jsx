@@ -1,29 +1,16 @@
-import React, { useMemo } from "react";
-import { monthGridSun, dayNum, todayKey } from "./utils";
+import React, { useMemo, useState } from "react";
+import { Plus, X } from "lucide-react";
+import {
+  dayNum,
+  formatDayHeader,
+  getEventVisualStyle,
+  monthGridSun,
+  ownerShortName,
+  timeOf,
+  todayKey,
+} from "./utils";
 
-const DOW_SUN = ["S", "M", "T", "W", "T", "F", "S"];
-
-function getChipStyle(e) {
-  const type = e.activity_type || "";
-  const title = (e.title || "").toLowerCase();
-
-  if (title.includes("target") || type === "Sales Call") {
-    return "bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-l-2 border-emerald-500";
-  }
-  if (type === "Task" || title.includes("leads") || title.includes("quotation")) {
-    return "bg-amber-50 hover:bg-amber-100 text-amber-900 border-l-2 border-amber-500";
-  }
-  if (type === "Appointment" || title.includes("test drive") || title.includes("walk-in")) {
-    return "bg-teal-50 hover:bg-teal-100 text-teal-800 border-l-2 border-teal-500";
-  }
-  if (type === "Follow-up") {
-    return "bg-blue-50 hover:bg-blue-100 text-blue-800 border-l-2 border-blue-500";
-  }
-  if (type === "Customer Meeting") {
-    return "bg-cyan-50 hover:bg-cyan-100 text-cyan-800 border-l-2 border-cyan-500";
-  }
-  return "bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border-l-2 border-indigo-500";
-}
+const DOW_SUN = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
 
 export default function MonthGrid({
   anchor,
@@ -32,22 +19,28 @@ export default function MonthGrid({
   eventsByDay = {},
   onOpenEvent,
   onNewEvent,
+  colorMode = "type",
+  memberColorMap = {},
+  showOwner = false,
 }) {
   const days = useMemo(() => monthGridSun(anchor), [anchor]);
   const currentMonthPrefix = anchor.slice(0, 7);
   const today = todayKey();
+  const [overflowDay, setOverflowDay] = useState(null);
+
+  const overflowEvents = overflowDay ? eventsByDay[overflowDay] || [] : [];
 
   return (
     <div
-      className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-3.5 sm:p-4"
+      className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs overflow-hidden relative"
       data-testid="month-grid-container"
     >
-      {/* 7 Columns Headers: S M T W T F S */}
-      <div className="grid grid-cols-7 gap-1.5 sm:gap-2 mb-2">
-        {DOW_SUN.map((d, idx) => (
+      {/* Weekday Header Strip */}
+      <div className="grid grid-cols-7 border-b border-slate-200 bg-slate-50/60">
+        {DOW_SUN.map((d) => (
           <div
-            key={idx}
-            className="text-center font-bold text-[11px] uppercase tracking-wider text-slate-400 py-1"
+            key={d}
+            className="text-center font-semibold text-[11px] tracking-wider text-slate-500 py-2 border-r last:border-r-0 border-slate-200/70"
           >
             {d}
           </div>
@@ -55,12 +48,14 @@ export default function MonthGrid({
       </div>
 
       {/* 42 Day Cells Grid */}
-      <div className="grid grid-cols-7 gap-1.5 sm:gap-2">
-        {days.map((k) => {
+      <div className="grid grid-cols-7">
+        {days.map((k, idx) => {
           const isSelected = k === selectedDate;
           const isToday = k === today;
           const isCurrentMonth = k.startsWith(currentMonthPrefix);
           const dayEvents = eventsByDay[k] || [];
+          const isLastRow = idx >= 35;
+          const isLastCol = (idx + 1) % 7 === 0;
 
           return (
             <div
@@ -68,38 +63,56 @@ export default function MonthGrid({
               onClick={() => onSelectDate(k)}
               onDoubleClick={() => onNewEvent(k, 10)}
               data-testid={`day-cell-${k}`}
-              className={`min-h-[92px] sm:min-h-[104px] rounded-xl p-1.5 sm:p-2 cursor-pointer transition-all duration-150 flex flex-col justify-between select-none ${
+              className={`group min-h-[104px] sm:min-h-[116px] p-1.5 cursor-pointer transition-colors flex flex-col select-none ${
+                !isLastCol ? "border-r border-slate-200/80" : ""
+              } ${!isLastRow ? "border-b border-slate-200/80" : ""} ${
                 isSelected
-                  ? "bg-blue-50/80 border-2 border-[#007AFF] ring-2 ring-[#007AFF]/20 shadow-sm"
+                  ? "bg-blue-50/60 ring-1 ring-inset ring-[#1A73E8]/50"
                   : isCurrentMonth
-                  ? "bg-slate-50/70 hover:bg-slate-100/80 border border-slate-200/70 hover:border-slate-300"
-                  : "bg-slate-50/30 border border-slate-100 text-slate-300 opacity-40"
+                  ? "bg-white hover:bg-slate-50/70"
+                  : "bg-slate-50/45 text-slate-400"
               }`}
             >
               {/* Day Number Header */}
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between mb-1 px-0.5">
                 <span
-                  className={`text-xs font-semibold leading-none ${
-                    isSelected
-                      ? "text-[#007AFF] font-extrabold text-sm"
-                      : isToday
-                      ? "px-1.5 py-0.5 rounded-full bg-[#007AFF] text-white font-bold text-[11px]"
+                  className={`w-6 h-6 rounded-full inline-flex items-center justify-center text-xs transition-colors ${
+                    isToday
+                      ? "bg-[#1A73E8] text-white font-bold shadow-2xs"
+                      : isSelected
+                      ? "bg-blue-100 text-[#1A73E8] font-bold"
                       : isCurrentMonth
-                      ? "text-slate-700"
-                      : "text-slate-400"
+                      ? "text-slate-700 font-semibold"
+                      : "text-slate-400 font-medium"
                   }`}
                 >
                   {dayNum(k)}
                 </span>
-                {dayEvents.length > 0 && !isSelected && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#007AFF]" />
-                )}
+
+                <button
+                  type="button"
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onNewEvent(k, 10);
+                  }}
+                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded-full hover:bg-slate-200/80 text-slate-500 transition-opacity cursor-pointer"
+                  title={`New activity on ${k}`}
+                  aria-label={`New activity on ${k}`}
+                >
+                  <Plus size={13} />
+                </button>
               </div>
 
-              {/* Event Chips */}
-              <div className="space-y-1 my-1 flex-1 overflow-hidden">
+              {/* Event Pills */}
+              <div className="space-y-0.5 flex-1 overflow-hidden">
                 {dayEvents.slice(0, 3).map((e) => {
-                  const chipCls = getChipStyle(e);
+                  const st = getEventVisualStyle(e, colorMode, memberColorMap);
+                  const ownerTag =
+                    showOwner && e.assigned_to_name && !e.system
+                      ? ownerShortName(e.assigned_to_name)
+                      : "";
+                  const timePrefix = !e.all_day && e.start_at ? timeOf(e.start_at).replace(":00 ", " ") : "";
+
                   return (
                     <button
                       key={e.id}
@@ -108,25 +121,123 @@ export default function MonthGrid({
                         ev.stopPropagation();
                         onOpenEvent(e);
                       }}
-                      className={`w-full text-left truncate rounded px-1.5 py-0.5 text-[10px] font-medium transition-transform active:scale-98 ${chipCls} ${
-                        e.status === "Completed" ? "line-through opacity-60" : ""
+                      data-testid={`event-${e.id}`}
+                      className={`w-full text-left rounded px-1.5 py-0.5 text-[11px] leading-tight flex items-center gap-1 transition-all hover:brightness-95 cursor-pointer ${
+                        e.status === "Cancelled" || e.status === "Completed"
+                          ? "opacity-70"
+                          : ""
                       }`}
-                      title={`${e.title} (${e.activity_type})`}
+                      style={{
+                        backgroundColor: st.bg,
+                        color: st.text,
+                        borderLeft: `3px solid ${st.accent}`,
+                      }}
+                      title={`${e.title}${e.assigned_to_name ? ` — ${e.assigned_to_name}` : ""} (${e.activity_type}${e.status ? `, ${e.status}` : ""})`}
                     >
-                      {e.title}
+                      {timePrefix && (
+                        <span className="text-[10px] font-semibold opacity-75 shrink-0 hidden sm:inline">
+                          {timePrefix}
+                        </span>
+                      )}
+                      <span
+                        className={`truncate font-medium flex-1 ${
+                          e.status === "Completed" || e.status === "Cancelled" ? "line-through" : ""
+                        }`}
+                      >
+                        {e.title}
+                      </span>
+                      {ownerTag && (
+                        <span className="text-[9px] font-bold px-1 rounded bg-white/70 text-slate-700 shrink-0 hidden md:inline">
+                          {ownerTag}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
                 {dayEvents.length > 3 && (
-                  <div className="text-[9px] font-semibold text-slate-500 px-1">
+                  <button
+                    type="button"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setOverflowDay(k);
+                    }}
+                    className="w-full text-left text-[10px] font-semibold text-[#1A73E8] hover:bg-blue-50 rounded px-1.5 py-0.5 cursor-pointer"
+                    data-testid={`day-more-${k}`}
+                  >
                     +{dayEvents.length - 3} more
-                  </div>
+                  </button>
                 )}
               </div>
             </div>
           );
         })}
       </div>
+
+      {/* Day Overflow Modal */}
+      {overflowDay && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setOverflowDay(null)}
+          data-testid="month-overflow-modal"
+        >
+          <div
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <h4 className="text-sm font-bold text-[#262262]">{formatDayHeader(overflowDay)}</h4>
+                <p className="text-[11px] text-slate-500">
+                  {overflowEvents.length} scheduled {overflowEvents.length === 1 ? "activity" : "activities"}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOverflowDay(null)}
+                className="p-1 rounded-full hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="p-3 max-h-80 overflow-y-auto fe-scroll space-y-1.5">
+              {overflowEvents.map((e) => {
+                const st = getEventVisualStyle(e, colorMode, memberColorMap);
+                return (
+                  <button
+                    key={e.id}
+                    type="button"
+                    onClick={() => {
+                      setOverflowDay(null);
+                      onOpenEvent(e);
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-xl flex items-center justify-between gap-2 hover:brightness-95 transition-all cursor-pointer"
+                    style={{
+                      backgroundColor: st.bg,
+                      color: st.text,
+                      borderLeft: `3px solid ${st.accent}`,
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div className={`text-xs font-semibold truncate ${e.status === "Completed" ? "line-through" : ""}`}>
+                        {e.title}
+                      </div>
+                      <div className="text-[10px] opacity-80 truncate">
+                        {e.all_day ? "All day" : timeOf(e.start_at)} · {e.activity_type}
+                        {e.assigned_to_name ? ` · ${e.assigned_to_name}` : ""}
+                      </div>
+                    </div>
+                    {e.status && (
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-white/80 text-slate-700 shrink-0">
+                        {e.status}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

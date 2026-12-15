@@ -1,6 +1,8 @@
 """Calendar & Activities: events stored in `activities` (feeds dashboard metrics) + system meeting schedule."""
 from __future__ import annotations
 
+import csv
+import io
 import re
 import uuid
 from datetime import date, datetime, time, timedelta
@@ -8,6 +10,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from auth import can_approve_missed_calendar, can_edit_archive_records, get_current_user, has_permission, require_edit_archive, require_missed_calendar_approver
@@ -21,6 +24,10 @@ STATUSES = ["Planned", "Completed", "Cancelled"]
 
 def timeof_ist(iso: str) -> str:
     return datetime.fromisoformat(iso).astimezone(IST).strftime("%d %b %I:%M %p")
+
+
+def is_super_admin(user: dict) -> bool:
+    return bool(user.get("is_super_admin"))
 
 
 def full_view(user: dict) -> bool:
@@ -69,35 +76,502 @@ def can_edit(user: dict, e: dict) -> bool:
     return e["assigned_to"] == user["id"] or e.get("created_by") == user["id"]
 
 
+async def _users_lookup() -> tuple[list[dict], dict[str, dict]]:
+    """Fetch non-test, non-duplicate users for metadata and owner/creator enrichment."""
+    all_users = [
+        u async for u in db.users.find(
+            {"is_test": {"$ne": True}, "is_duplicate": {"$ne": True}},
+            {
+                "_id": 0,
+                "id": 1,
+                "name": 1,
+                "email": 1,
+                "department": 1,
+                "team": 1,
+                "designation": 1,
+                "is_active": 1,
+                "is_archived": 1,
+                "is_super_admin": 1,
+            },
+        )
+    ]
+    umap = {u["id"]: u for u in all_users}
+    active_people = [
+        u for u in all_users if u.get("is_active", True) and not u.get("is_archived")
+    ]
+    active_people.sort(key=lambda u: (u.get("name") or "").lower())
+    return active_people, umap
+
+
+def _enrich_event(x: dict, umap: dict[str, dict]) -> dict:
+    owner = umap.get(x.get("assigned_to") or "")
+    creator = umap.get(x.get("created_by") or "")
+    att_names = [umap[aid]["name"] for aid in (x.get("attendee_ids") or []) if aid in umap]
+    return {
+        **x,
+        "assigned_to_name": (owner or {}).get("name") or x.get("assigned_to_name") or "",
+        "assigned_to_department": (owner or {}).get("department") or x.get("assigned_to_department") or "",
+        "assigned_to_team": (owner or {}).get("team") or x.get("assigned_to_team") or "",
+        "created_by_name": (creator or {}).get("name") or x.get("created_by_name") or "",
+        "attendee_names": att_names,
+    }
+
+
+def _parse_csv_param(raw: Optional[str]) -> Optional[list[str]]:
+    if not raw:
+        return None
+    vals = [v.strip() for v in raw.split(",") if v.strip()]
+    return vals or None
+
+
+def _matches_user_filter(x: dict, target_uids: Optional[set[str]]) -> bool:
+    if target_uids is None:
+        return True
+    if not target_uids:
+        return False
+    if x.get("assigned_to") in target_uids:
+        return True
+    return bool(set(x.get("attendee_ids") or []) & target_uids)
+
+
+async def _query_calendar_events(
+    *,
+    user: dict,
+    start: str,
+    end: str,
+    scope: str = "mine",
+    user_id: Optional[str] = None,
+    user_ids: Optional[str] = None,
+    department: Optional[str] = None,
+    team: Optional[str] = None,
+    activity_type: Optional[str] = None,
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+    max_days: int = 400,
+) -> tuple[date, date, list[dict], dict[str, dict]]:
+    if scope not in ("mine", "team", "all"):
+        raise HTTPException(status_code=400, detail="Invalid calendar scope")
+    if scope == "all" and not is_super_admin(user):
+        raise HTTPException(status_code=403, detail="Super Admin access is required for All Team calendar visibility")
+    try:
+        s, e = date.fromisoformat(start[:10]), date.fromisoformat(end[:10])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid start or end date")
+    if e < s:
+        raise HTTPException(status_code=400, detail="End date must be on or after start date")
+    if (e - s).days > max_days:
+        raise HTTPException(status_code=400, detail="Range too large")
+
+    _, umap = await _users_lookup()
+
+    if user_ids == "__NONE__":
+        return s, e, [], umap
+
+    target_uids: Optional[set[str]] = None
+    parsed_uids = _parse_csv_param(user_ids)
+    if parsed_uids:
+        target_uids = set(parsed_uids)
+    elif user_id:
+        target_uids = {user_id.strip()}
+
+    dept_filter = (department or "").strip()
+    team_filter = (team or "").strip()
+    if (dept_filter or team_filter) and (scope == "all" or full_view(user)):
+        matched_dept_uids = {
+            uid
+            for uid, u in umap.items()
+            if (not dept_filter or (u.get("department") or "").strip().lower() == dept_filter.lower())
+            and (not team_filter or (u.get("team") or "").strip().lower() == team_filter.lower())
+        }
+        target_uids = matched_dept_uids if target_uids is None else (target_uids & matched_dept_uids)
+
+    type_list = _parse_csv_param(activity_type)
+    status_list = _parse_csv_param(status)
+
+    rs, re_ = ist_dt(s, 0, 0), ist_dt(e + timedelta(days=1), 0, 0)
+    flt: dict = {"start_at": {"$lt": re_}, "end_at": {"$gte": rs}, "is_deleted": {"$ne": True}}
+    if type_list:
+        flt["activity_type"] = {"$in": type_list}
+    if status_list:
+        flt["status"] = {"$in": status_list}
+
+    rows = [x async for x in db.activities.find(flt, {"_id": 0}).sort("start_at", 1)]
+    mine = lambda x: x.get("assigned_to") == user["id"] or user["id"] in (x.get("attendee_ids") or []) or x.get("created_by") == user["id"]  # noqa: E731
+    q_lower = (q or "").strip().lower()
+
+    out: list[dict] = []
+    for x in rows:
+        if not _matches_user_filter(x, target_uids):
+            continue
+
+        if (scope == "all" and is_super_admin(user)) or mine(x) or (full_view(user) and scope == "team"):
+            item = _enrich_event(x, umap)
+        elif scope == "team":
+            if x.get("visibility") == "TEAM":
+                item = _enrich_event(x, umap)
+            else:
+                b = _busy(x)
+                owner = umap.get(x.get("assigned_to") or "")
+                b["assigned_to_name"] = (owner or {}).get("name") or ""
+                item = b
+        elif x.get("visibility") == "TEAM" and user["id"] in (x.get("attendee_ids") or []):
+            item = _enrich_event(x, umap)
+        else:
+            continue
+
+        # Apply text/type/status filters AFTER visibility resolution so private Busy blocks do not leak details
+        if item.get("busy"):
+            if q_lower or type_list or status_list:
+                continue
+        else:
+            if type_list and item.get("activity_type") not in type_list:
+                continue
+            if status_list and item.get("status") not in status_list:
+                continue
+            if q_lower:
+                haystack = " ".join(
+                    str(item.get(k) or "")
+                    for k in ("title", "activity_type", "notes", "outcome", "location", "assigned_to_name", "assigned_to_department", "status")
+                ).lower()
+                if q_lower not in haystack:
+                    continue
+
+        out.append(item)
+
+    return s, e, out, umap
+
+
 @router.get("/calendar/meta")
 async def calendar_meta(user: dict = Depends(get_current_user)):
-    people = [{"id": u["id"], "name": u["name"]} async for u in db.users.find(
-        {"is_active": True, "is_test": {"$ne": True}, "is_duplicate": {"$ne": True}}, {"_id": 0, "id": 1, "name": 1})]
-    return {"types": TYPES, "statuses": STATUSES, "people": people, "full_view": full_view(user)}
+    active_people, _ = await _users_lookup()
+    people = [
+        {
+            "id": u["id"],
+            "name": u["name"],
+            "department": u.get("department") or "",
+            "team": u.get("team") or "",
+            "designation": u.get("designation") or "",
+            "is_super_admin": bool(u.get("is_super_admin")),
+        }
+        for u in active_people
+    ]
+    departments = sorted({p["department"].strip() for p in people if p["department"].strip()})
+    teams = sorted({p["team"].strip() for p in people if p["team"].strip()})
+    super_admin = is_super_admin(user)
+    return {
+        "types": TYPES,
+        "statuses": STATUSES,
+        "people": people,
+        "departments": departments,
+        "teams": teams,
+        "full_view": full_view(user),
+        "is_super_admin": super_admin,
+        "all_team_access": super_admin,
+        "can_export": super_admin,
+    }
 
 
 @router.get("/calendar/events")
-async def list_events(start: str, end: str, scope: str = "mine", user_id: Optional[str] = None, user: dict = Depends(get_current_user)):
-    s, e = date.fromisoformat(start[:10]), date.fromisoformat(end[:10])
-    if (e - s).days > 400:
-        raise HTTPException(status_code=400, detail="Range too large")
-    rs, re_ = ist_dt(s, 0, 0), ist_dt(e + timedelta(days=1), 0, 0)
-    flt = {"start_at": {"$lt": re_}, "end_at": {"$gte": rs}}
-    rows = [x async for x in db.activities.find(flt, {"_id": 0})]
-    mine = lambda x: x["assigned_to"] == user["id"] or user["id"] in (x.get("attendee_ids") or []) or x.get("created_by") == user["id"]  # noqa: E731
-    out = []
-    for x in rows:
-        if user_id and x["assigned_to"] != user_id and user_id not in (x.get("attendee_ids") or []):
-            continue
-        if mine(x) or (full_view(user) and scope == "team"):
-            out.append(x)
-        elif scope == "team":
-            out.append(x if x.get("visibility") == "TEAM" else _busy(x))
-        elif x.get("visibility") == "TEAM" and user["id"] in (x.get("attendee_ids") or []):
-            out.append(x)
+async def list_events(
+    start: str,
+    end: str,
+    scope: str = "mine",
+    user_id: Optional[str] = None,
+    user_ids: Optional[str] = None,
+    department: Optional[str] = None,
+    team: Optional[str] = None,
+    activity_type: Optional[str] = None,
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+    include_system: bool = True,
+    user: dict = Depends(get_current_user),
+):
+    s, e, out, _ = await _query_calendar_events(
+        user=user,
+        start=start,
+        end=end,
+        scope=scope,
+        user_id=user_id,
+        user_ids=user_ids,
+        department=department,
+        team=team,
+        activity_type=activity_type,
+        status=status,
+        q=q,
+        max_days=400,
+    )
     # Trigger real-time missed-activity notification detection for current user's open tasks
     await detect_missed_calendar_activities(user_id=user["id"])
-    return out + system_events(s, e)
+
+    sys_out: list[dict] = []
+    if include_system and user_ids != "__NONE__":
+        type_list = _parse_csv_param(activity_type)
+        status_list = _parse_csv_param(status)
+        q_lower = (q or "").strip().lower()
+        for se in system_events(s, e):
+            if type_list and se["activity_type"] not in type_list:
+                continue
+            if status_list and se["status"] not in status_list:
+                continue
+            if q_lower and q_lower not in f"{se['title']} {se['activity_type']} {se.get('notes', '')}".lower():
+                continue
+            sys_out.append(se)
+
+    return out + sys_out
+
+
+def _fmt_ist_date(doc: dict) -> str:
+    cd = (doc.get("calendar_date") or "").strip()[:10]
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", cd):
+        return cd
+    sa = doc.get("start_at") or ""
+    if sa:
+        try:
+            return datetime.fromisoformat(sa).astimezone(IST).date().isoformat()
+        except ValueError:
+            pass
+    return ""
+
+
+def _fmt_ist_time(iso: Optional[str], all_day: bool = False) -> str:
+    if all_day:
+        return "All Day"
+    if not iso:
+        return ""
+    try:
+        return datetime.fromisoformat(iso).astimezone(IST).strftime("%I:%M %p")
+    except ValueError:
+        return ""
+
+
+def _fmt_ist_timestamp(iso: Optional[str]) -> str:
+    if not iso:
+        return ""
+    try:
+        return datetime.fromisoformat(iso).astimezone(IST).strftime("%Y-%m-%d %I:%M %p IST")
+    except ValueError:
+        return str(iso)
+
+
+@router.get("/calendar/export")
+async def export_calendar(
+    start: str,
+    end: str,
+    format: str = "xlsx",
+    scope: str = "all",
+    user_id: Optional[str] = None,
+    user_ids: Optional[str] = None,
+    department: Optional[str] = None,
+    team: Optional[str] = None,
+    activity_type: Optional[str] = None,
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    if not is_super_admin(user):
+        raise HTTPException(status_code=403, detail="Only Super Admin can download calendar and activity data")
+    fmt = (format or "xlsx").strip().lower()
+    if fmt not in ("csv", "xlsx", "pdf"):
+        raise HTTPException(status_code=400, detail="Unsupported export format. Allowed: csv, xlsx, pdf")
+
+    s, e, events, umap = await _query_calendar_events(
+        user=user,
+        start=start,
+        end=end,
+        scope=scope,
+        user_id=user_id,
+        user_ids=user_ids,
+        department=department,
+        team=team,
+        activity_type=activity_type,
+        status=status,
+        q=q,
+        max_days=730,
+    )
+
+    headers = [
+        "Date",
+        "Start Time",
+        "End Time",
+        "Activity / Task Title",
+        "Description / Notes",
+        "Employee Name",
+        "Department/Team",
+        "Activity Type",
+        "Status",
+        "Created By",
+        "Last Updated",
+    ]
+
+    rows: list[list[str]] = []
+    for ev in events:
+        dept = (ev.get("assigned_to_department") or "").strip()
+        tm = (ev.get("assigned_to_team") or "").strip()
+        if dept and tm and dept != tm:
+            dept_team = f"{dept} / {tm}"
+        else:
+            dept_team = dept or tm
+
+        notes_val = (ev.get("notes") or "").strip()
+        outcome_val = (ev.get("outcome") or "").strip()
+        if notes_val and outcome_val and outcome_val not in notes_val:
+            desc = f"{notes_val} | Outcome: {outcome_val}"
+        else:
+            desc = notes_val or outcome_val
+
+        rows.append([
+            _fmt_ist_date(ev),
+            _fmt_ist_time(ev.get("start_at"), bool(ev.get("all_day"))),
+            _fmt_ist_time(ev.get("end_at"), bool(ev.get("all_day"))),
+            ev.get("title") or "",
+            desc,
+            ev.get("assigned_to_name") or "",
+            dept_team,
+            ev.get("activity_type") or "",
+            ev.get("status") or "",
+            ev.get("created_by_name") or "",
+            _fmt_ist_timestamp(ev.get("updated_at") or ev.get("created_at")),
+        ])
+
+    scope_labels = {"all": "All Team", "team": "Department / Team", "mine": "Own Calendar"}
+    filter_parts = [f"Date Range: {s.isoformat()} to {e.isoformat()}", f"Scope: {scope_labels.get(scope, scope)}"]
+    if user_ids == "__NONE__":
+        filter_parts.append("Employees: None selected")
+    elif user_ids:
+        names = [umap[uid]["name"] for uid in _parse_csv_param(user_ids) or [] if uid in umap]
+        if names:
+            filter_parts.append(f"Employees: {', '.join(names)}")
+    elif user_id and user_id in umap:
+        filter_parts.append(f"Employee: {umap[user_id]['name']}")
+    if department:
+        filter_parts.append(f"Department: {department}")
+    if team:
+        filter_parts.append(f"Team: {team}")
+    if activity_type:
+        filter_parts.append(f"Activity Type: {activity_type}")
+    if status:
+        filter_parts.append(f"Status: {status}")
+    if q and q.strip():
+        filter_parts.append(f"Search: {q.strip()}")
+    filter_parts.append(f"Records: {len(rows)}")
+    filter_summary = " | ".join(filter_parts)
+
+    filename = f"TaskBoard_Calendar_{s.isoformat()}_to_{e.isoformat()}.{fmt}"
+
+    await audit(
+        user,
+        "CALENDAR_DATA_EXPORTED",
+        "calendar",
+        f"{s.isoformat()}:{e.isoformat()}",
+        details={
+            "format": fmt,
+            "scope": scope,
+            "start": s.isoformat(),
+            "end": e.isoformat(),
+            "record_count": len(rows),
+            "filters": {
+                "user_id": user_id,
+                "user_ids": user_ids,
+                "department": department,
+                "team": team,
+                "activity_type": activity_type,
+                "status": status,
+                "q": q,
+            },
+        },
+    )
+
+    if fmt == "csv":
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["TaskBoard — Calendar & Activities Export"])
+        writer.writerow([filter_summary])
+        writer.writerow([])
+        writer.writerow(headers)
+        writer.writerows(rows)
+        return Response(
+            content="\ufeff" + out.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    if fmt == "xlsx":
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Calendar Activities"
+        ws.append(["TaskBoard — Calendar & Activities Export"])
+        ws["A1"].font = Font(bold=True, size=13, color="262262")
+        ws.append([filter_summary])
+        ws["A2"].font = Font(italic=True, size=10, color="475569")
+        ws.append([])
+        ws.append(headers)
+
+        header_fill = PatternFill(start_color="262262", end_color="262262", fill_type="solid")
+        header_font = Font(bold=True, color="FFFFFF", size=10)
+        for cell in ws[4]:
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="left", vertical="center")
+
+        for r in rows:
+            ws.append(r)
+
+        ws.freeze_panes = "A5"
+        for idx, col_title in enumerate(headers, start=1):
+            max_len = len(col_title)
+            for row_idx in range(5, ws.max_row + 1):
+                val = str(ws.cell(row=row_idx, column=idx).value or "")
+                max_len = max(max_len, min(len(val), 48))
+                ws.cell(row=row_idx, column=idx).alignment = Alignment(vertical="top", wrap_text=True)
+            ws.column_dimensions[get_column_letter(idx)].width = max(max_len + 4, 12)
+
+        buf = io.BytesIO()
+        wb.save(buf)
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    # PDF export
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    buf = io.BytesIO()
+    styles = getSampleStyleSheet()
+    pdf_rows = [headers] + [
+        [Paragraph(str(cell or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"), styles["BodyText"]) if i in (3, 4) else str(cell or "") for i, cell in enumerate(r)]
+        for r in rows
+    ]
+    styles["BodyText"].fontSize = 6.5
+    styles["BodyText"].leading = 8
+    tbl = Table(pdf_rows, repeatRows=1, colWidths=[52, 46, 46, 110, 130, 75, 75, 65, 48, 65, 72])
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#262262")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 6.5),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#CBD5E1")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+    ]))
+    SimpleDocTemplate(buf, pagesize=landscape(A4), leftMargin=20, rightMargin=20, topMargin=22, bottomMargin=20, title="TaskBoard Calendar Export").build([
+        Paragraph("TaskBoard — Calendar &amp; Activities Export", styles["Title"]),
+        Paragraph(filter_summary, styles["Normal"]),
+        Spacer(1, 8),
+        tbl,
+    ])
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 class RecurrenceIn(BaseModel):
@@ -228,6 +702,8 @@ async def update_event(eid: str, payload: EventIn, scope: str = "this", user: di
         raise HTTPException(status_code=400, detail="Lead follow-up activities are managed from the Lead record")
     _validate(payload)
     d = await _norm(payload, user, old["assigned_to"])
+    if not d.get("calendar_date"):
+        d["calendar_date"] = datetime.fromisoformat(d["start_at"]).astimezone(IST).date().isoformat()
     d["updated_at"] = now_iso()
     if d["start_at"] != old["start_at"] or d.get("reminder_minutes") != old.get("reminder_minutes"):
         d["reminder_sent"] = False

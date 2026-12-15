@@ -123,9 +123,16 @@ export default function DayAgendaTimeline({
                       </span>
                     )}
                   </div>
-                  {e.location && (
-                    <div className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5">
-                      <MapPin size={10} /> {e.location}
+                  {(e.location || e.assigned_to_name) && (
+                    <div className="text-[11px] text-slate-500 flex items-center gap-2 mt-0.5 flex-wrap">
+                      {e.assigned_to_name && !e.system && (
+                        <span className="font-medium text-slate-600">{e.assigned_to_name}</span>
+                      )}
+                      {e.location && (
+                        <span className="inline-flex items-center gap-1">
+                          <MapPin size={10} /> {e.location}
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>

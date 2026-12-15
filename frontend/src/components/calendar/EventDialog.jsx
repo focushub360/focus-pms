@@ -115,10 +115,35 @@ function ReadonlyModal({ e, onClose }) {
                 {e.status}
               </span>
             )}
+            {e.priority && (
+              <span className="fe-chip bg-slate-100 text-slate-700 border border-slate-200">
+                Priority: {e.priority}
+              </span>
+            )}
             <span className="text-xs text-slate-500">
               {e.visibility === "TEAM" ? "Shared team event" : "Private"}
             </span>
           </div>
+          {e.assigned_to_name && !e.system && (
+            <div className="text-xs text-slate-700 flex flex-wrap items-center gap-x-4 gap-y-1 bg-slate-50 rounded-xl px-3 py-2 border border-slate-200/70">
+              <span>
+                <span className="text-slate-400 font-medium">Owner:</span>{" "}
+                <strong className="text-[#262262]">{e.assigned_to_name}</strong>
+              </span>
+              {e.assigned_to_department && (
+                <span>
+                  <span className="text-slate-400 font-medium">Team:</span>{" "}
+                  <span>{e.assigned_to_department}</span>
+                </span>
+              )}
+              {e.created_by_name && (
+                <span>
+                  <span className="text-slate-400 font-medium">Created by:</span>{" "}
+                  <span>{e.created_by_name}</span>
+                </span>
+              )}
+            </div>
+          )}
           {isLeadFollowup && (
             <div className="p-3 bg-blue-50/70 border border-blue-100 rounded-xl text-xs text-blue-900">
               Follow-up date, time, and completion are managed on the Lead record.
@@ -133,6 +158,11 @@ function ReadonlyModal({ e, onClose }) {
           {e.notes && (
             <div className="p-3 bg-slate-50 rounded-xl text-xs text-slate-700 leading-relaxed">
               {e.notes}
+            </div>
+          )}
+          {e.outcome && (
+            <div className="p-3 bg-emerald-50/60 border border-emerald-100 rounded-xl text-xs text-emerald-900 leading-relaxed">
+              <span className="font-semibold">Outcome: </span>{e.outcome}
             </div>
           )}
         </div>
@@ -376,24 +406,54 @@ export default function EventDialog({ event, day, hour, meta, onClose, onSaved }
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">
-                    Status
-                  </label>
-                  <select
-                    className="fe-input py-2 text-xs sm:text-sm"
-                    value={f.status}
-                    onChange={set("status")}
-                    data-testid="event-status"
-                  >
-                    {(meta?.statuses || ["Planned", "Completed", "Cancelled"]).map((s) => (
-                      <option key={s} value={s}>
-                        {s}
-                      </option>
-                    ))}
-                  </select>
+                  <div>
+                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">
+                      Status
+                    </label>
+                    <select
+                      className="fe-input py-2 text-xs sm:text-sm"
+                      value={f.status}
+                      onChange={set("status")}
+                      data-testid="event-status"
+                    >
+                      {(meta?.statuses || ["Planned", "Completed", "Cancelled"]).map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
-              </div>
+
+                {/* Owner / Assigned Employee (Super Admin / HOD can assign or view owner) */}
+                {(user?.is_super_admin || meta?.full_view) && meta?.people?.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">
+                        Assigned Employee / Owner
+                      </label>
+                      <select
+                        className="fe-input py-2 text-xs sm:text-sm"
+                        value={f.assigned_to || user?.id || ""}
+                        onChange={set("assigned_to")}
+                        data-testid="event-owner"
+                      >
+                        {meta.people.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name}{p.department ? ` (${p.department})` : ""}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {event?.created_by_name && (
+                      <div className="flex flex-col justify-end pb-1.5 text-xs text-slate-500">
+                        <span>
+                          Created by <strong className="text-slate-700">{event.created_by_name}</strong>
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
 
               {/* Quantitative Target (Shown dynamically for Tasks) */}
               {isTask && (
