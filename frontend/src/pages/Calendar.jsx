@@ -9,6 +9,7 @@ import CalendarSidebar from "@/components/calendar/CalendarSidebar";
 import MonthGrid from "@/components/calendar/MonthGrid";
 import DayAgendaTimeline from "@/components/calendar/DayAgendaTimeline";
 import ActionChecklist from "@/components/calendar/ActionChecklist";
+import { copyTextToClipboard } from "@/components/calendar/dailyReport";
 import MissedApprovalsPanel from "@/components/calendar/MissedApprovalsPanel";
 import { WeekView, DayView, AgendaView, YearView } from "@/components/calendar/Views";
 import EventDialog from "@/components/calendar/EventDialog";
@@ -69,6 +70,27 @@ export default function CalendarPage() {
   const [dlg, setDlg] = useState(null);
   const pendingMutationsRef = useRef({});
 
+  // Daily Task Report: role-scoped employee selector & persisted daily task list
+  const [dailyEmpMeta, setDailyEmpMeta] = useState({
+    can_select: false,
+    role_scope: "OWN",
+    default_employee_id: null,
+    employees: [],
+  });
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState(() => user?.id || null);
+  const [dailyTasksData, setDailyTasksData] = useState({
+    tasks: [],
+    summary: null,
+    report_state: null,
+    employee: null,
+    configured_statuses: ["Planned", "In Progress", "Pending", "On Hold", "Completed", "Cancelled"],
+    latest_submission: null,
+    submission_history: [],
+  });
+  const [loadingDailyTasks, setLoadingDailyTasks] = useState(false);
+  const [dailyTaskError, setDailyTaskError] = useState("");
+  const dailyReqSeqRef = useRef(0);
+
   // Ensure Super Admin defaults to All Team scope once user profile hydrates
   useEffect(() => {
     if (user && !scopeInitializedRef.current) {
@@ -97,13 +119,70 @@ export default function CalendarPage() {
       .catch(() => {
         setMeta({
           types: ["Meeting", "Customer Meeting", "Sales Call", "Follow-up", "Task", "Appointment", "Project Deadline", "Reminder"],
-          statuses: ["Planned", "Completed", "Cancelled"],
+          statuses: ["Planned", "In Progress", "Pending", "On Hold", "Completed", "Cancelled"],
           people: [],
           departments: [],
           teams: [],
         });
       });
   }, []);
+
+  // Load role-scoped employee list for Daily Task Report selector
+  useEffect(() => {
+    if (!user?.id) return;
+    api
+      .get("/calendar/daily-tasks/employees")
+      .then((r) => {
+        const d = r.data || {};
+        const employees = Array.isArray(d.employees) ? d.employees : [];
+        const canSelect = Boolean(d.can_select);
+        const defId = d.default_employee_id || user.id;
+        setDailyEmpMeta({
+          can_select: canSelect,
+          role_scope: d.role_scope || "OWN",
+          default_employee_id: defId,
+          employees,
+        });
+        setSelectedEmployeeId((prev) => {
+          if (!canSelect) return user.id;
+          if (prev && employees.some((e) => e.id === prev)) return prev;
+          return defId;
+        });
+      })
+      .catch(() => {
+        setDailyEmpMeta({
+          can_select: false,
+          role_scope: "OWN",
+          default_employee_id: user.id,
+          employees: [],
+        });
+        setSelectedEmployeeId(user.id);
+      });
+  }, [user?.id]);
+
+  const effectiveEmployeeId = useMemo(() => {
+    if (!dailyEmpMeta.can_select) return user?.id || null;
+    return selectedEmployeeId || dailyEmpMeta.default_employee_id || user?.id || null;
+  }, [dailyEmpMeta.can_select, dailyEmpMeta.default_employee_id, selectedEmployeeId, user?.id]);
+
+  const isViewingOwn = !effectiveEmployeeId || !user?.id || effectiveEmployeeId === user.id;
+
+  const selectedEmployeeObj = useMemo(() => {
+    if (dailyTasksData.employee && dailyTasksData.employee.id === effectiveEmployeeId) {
+      return dailyTasksData.employee;
+    }
+    const found = dailyEmpMeta.employees.find((e) => e.id === effectiveEmployeeId);
+    if (found) return found;
+    if (isViewingOwn && user) {
+      return {
+        id: user.id,
+        name: user.name,
+        department: user.department || "",
+        designation: user.designation || "",
+      };
+    }
+    return null;
+  }, [dailyTasksData.employee, dailyEmpMeta.employees, effectiveEmployeeId, isViewingOwn, user]);
 
   const people = useMemo(() => meta?.people || [], [meta]);
   const departments = useMemo(() => meta?.departments || [], [meta]);
@@ -200,12 +279,71 @@ export default function CalendarPage() {
       .catch(() => setLateRequests([]));
   }, [selectedDate]);
 
-  const reportState = missedStatus.report_state ||
-    submissionData.report_state || {
+  const loadDailyTasks = useCallback(() => {
+    if (!selectedDate || !user?.id) return;
+    const seq = ++dailyReqSeqRef.current;
+    setLoadingDailyTasks(true);
+    setDailyTaskError("");
+    const params = { date: selectedDate };
+    if (effectiveEmployeeId) {
+      params.employee_id = effectiveEmployeeId;
+    }
+    api
+      .get("/calendar/daily-tasks", { params })
+      .then((r) => {
+        if (seq !== dailyReqSeqRef.current) return;
+        const d = r.data || {};
+        setDailyTasksData({
+          tasks: Array.isArray(d.tasks) ? d.tasks : [],
+          summary: d.summary || null,
+          report_state: d.report_state || null,
+          employee: d.employee || null,
+          configured_statuses:
+            d.configured_statuses || meta?.statuses || ["Planned", "In Progress", "Pending", "On Hold", "Completed", "Cancelled"],
+          latest_submission: d.latest_submission || null,
+          submission_history: d.submission_history || [],
+        });
+      })
+      .catch((e) => {
+        if (seq !== dailyReqSeqRef.current) return;
+        setDailyTasksData((prev) => ({
+          ...prev,
+          tasks: [],
+          summary: null,
+          report_state: null,
+          latest_submission: null,
+          submission_history: [],
+        }));
+        setDailyTaskError(errMsg(e));
+      })
+      .finally(() => {
+        if (seq === dailyReqSeqRef.current) {
+          setLoadingDailyTasks(false);
+        }
+      });
+  }, [selectedDate, effectiveEmployeeId, meta?.statuses]);
+
+  useEffect(() => {
+    loadDailyTasks();
+  }, [loadDailyTasks]);
+
+  const effectiveSubmissionData = useMemo(() => {
+    if (isViewingOwn) return submissionData;
+    return {
+      latest: dailyTasksData.latest_submission || null,
+      history: dailyTasksData.submission_history || [],
+      report_state: dailyTasksData.report_state || null,
+    };
+  }, [isViewingOwn, submissionData, dailyTasksData]);
+
+  const reportState =
+    (isViewingOwn
+      ? missedStatus.report_state || submissionData.report_state || dailyTasksData.report_state
+      : dailyTasksData.report_state) || {
       activity_date: selectedDate,
       status: "Draft",
-      editable: true,
-      can_submit: true,
+      editable: isViewingOwn,
+      can_submit: isViewingOwn,
       can_request_approval: false,
     };
 
@@ -303,26 +441,32 @@ export default function CalendarPage() {
     return map;
   }, [filteredEvents]);
 
-  // Tasks for Action Checklist (strictly scoped to logged-in user & selectedDate so daily report submission remains clean)
+  // Tasks for Action Checklist: sourced from backend `/calendar/daily-tasks` for strict role-scoped accuracy.
+  // Optimistic local additions (temp `task-*` ids) are overlaid only when viewing own calendar.
   const checklistTasks = useMemo(() => {
-    return allEvents
-      .filter((e) => {
-        if (e.system || e.busy) return false;
-        if (user?.id && e.assigned_to && e.assigned_to !== user.id) return false;
-        const isTask = e.activity_type === "Task" || (e.metric_target !== null && e.metric_target !== undefined);
-        const eDate = e.calendar_date || keyOf(e.start_at);
-        return isTask && eDate === selectedDate;
-      })
-      .sort((a, b) => {
-        if (a.status === "Completed" && b.status !== "Completed") return 1;
-        if (a.status !== "Completed" && b.status === "Completed") return -1;
-        return (a.start_at || "").localeCompare(b.start_at || "");
-      });
-  }, [allEvents, selectedDate, user]);
+    const persisted = Array.isArray(dailyTasksData.tasks) ? dailyTasksData.tasks : [];
+    if (!isViewingOwn) return persisted;
+    const optimistic = customTasks.filter((e) => {
+      if (e.system || e.busy) return false;
+      const eDate = e.calendar_date || (e.start_at ? keyOf(e.start_at) : "");
+      const isTask = e.activity_type === "Task" || (e.metric_target !== null && e.metric_target !== undefined);
+      return isTask && eDate === selectedDate && (!e.assigned_to || e.assigned_to === user?.id);
+    });
+    if (optimistic.length === 0) return persisted;
+    const map = new Map();
+    persisted.forEach((t) => map.set(t.id, t));
+    optimistic.forEach((t) => map.set(t.id, t));
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.status === "Completed" && b.status !== "Completed") return 1;
+      if (a.status !== "Completed" && b.status === "Completed") return -1;
+      return (a.start_at || "").localeCompare(b.start_at || "");
+    });
+  }, [dailyTasksData.tasks, isViewingOwn, customTasks, selectedDate, user?.id]);
 
-  // Checkbox toggle (11 PM IST lock preserved)
-  const handleToggleComplete = useCallback(
+  // Status change (supports all PMS-configured statuses on own editable tasks)
+  const handleStatusChange = useCallback(
     async (taskId, nextStatus) => {
+      if (!isViewingOwn) return;
       if (reportState?.editable === false) {
         toast.error(`Cannot modify tasks for ${selectedDate} (${reportState.status}).`);
         return;
@@ -330,6 +474,51 @@ export default function CalendarPage() {
       const updater = (prev) => prev.map((item) => (item.id === taskId ? { ...item, status: nextStatus } : item));
       setBackendEvents(updater);
       setCustomTasks(updater);
+      setDailyTasksData((prev) => ({
+        ...prev,
+        tasks: (prev.tasks || []).map((item) => (item.id === taskId ? { ...item, status: nextStatus } : item)),
+      }));
+
+      const sid = String(taskId);
+      if (sid.startsWith("task-")) {
+        pendingMutationsRef.current[sid] = { ...(pendingMutationsRef.current[sid] || {}), status: nextStatus };
+        toast.success(`Status updated to ${nextStatus}`);
+        return;
+      }
+      if (/^(proto-|rel-)/.test(sid)) return;
+
+      try {
+        const r = await api.patch(`/calendar/events/${taskId}/task-progress`, { status: nextStatus });
+        if (r.data?.id) {
+          setBackendEvents((prev) => prev.map((it) => (it.id === taskId ? r.data : it)));
+        }
+        loadDailyTasks();
+        toast.success(`Status updated to ${nextStatus}`);
+      } catch (e) {
+        toast.error(errMsg(e));
+        loadEvents();
+        loadMissed();
+        loadDailyTasks();
+      }
+    },
+    [isViewingOwn, reportState, selectedDate, loadEvents, loadMissed, loadDailyTasks]
+  );
+
+  // Checkbox toggle (11 PM IST lock preserved)
+  const handleToggleComplete = useCallback(
+    async (taskId, nextStatus) => {
+      if (!isViewingOwn) return;
+      if (reportState?.editable === false) {
+        toast.error(`Cannot modify tasks for ${selectedDate} (${reportState.status}).`);
+        return;
+      }
+      const updater = (prev) => prev.map((item) => (item.id === taskId ? { ...item, status: nextStatus } : item));
+      setBackendEvents(updater);
+      setCustomTasks(updater);
+      setDailyTasksData((prev) => ({
+        ...prev,
+        tasks: (prev.tasks || []).map((item) => (item.id === taskId ? { ...item, status: nextStatus } : item)),
+      }));
 
       const sid = String(taskId);
       if (sid.startsWith("task-")) {
@@ -344,19 +533,22 @@ export default function CalendarPage() {
         if (r.data?.id) {
           setBackendEvents((prev) => prev.map((it) => (it.id === taskId ? r.data : it)));
         }
+        loadDailyTasks();
         toast.success(nextStatus === "Completed" ? "Marked completed" : "Marked open");
       } catch (e) {
         toast.error(errMsg(e));
         loadEvents();
         loadMissed();
+        loadDailyTasks();
       }
     },
-    [reportState, selectedDate, loadEvents, loadMissed]
+    [isViewingOwn, reportState, selectedDate, loadEvents, loadMissed, loadDailyTasks]
   );
 
   // Metric update
   const handleUpdateMetric = useCallback(
     async (taskId, currentVal, targetVal) => {
+      if (!isViewingOwn) return;
       if (reportState?.editable === false) {
         toast.error(`Cannot update metrics for ${selectedDate} (${reportState.status}).`);
         return;
@@ -370,6 +562,14 @@ export default function CalendarPage() {
         );
       setBackendEvents(updater);
       setCustomTasks(updater);
+      setDailyTasksData((prev) => ({
+        ...prev,
+        tasks: (prev.tasks || []).map((item) =>
+          item.id === taskId
+            ? { ...item, metric_current: currentVal, status: isNowCompleted ? "Completed" : item.status }
+            : item
+        ),
+      }));
 
       const sid = String(taskId);
       const body = { metric_current: currentVal, ...(isNowCompleted ? { status: "Completed" } : {}) };
@@ -384,13 +584,15 @@ export default function CalendarPage() {
         if (r.data?.id) {
           setBackendEvents((prev) => prev.map((it) => (it.id === taskId ? r.data : it)));
         }
+        loadDailyTasks();
       } catch (e) {
         toast.error(errMsg(e));
         loadEvents();
         loadMissed();
+        loadDailyTasks();
       }
     },
-    [reportState, selectedDate, loadEvents, loadMissed]
+    [isViewingOwn, reportState, selectedDate, loadEvents, loadMissed, loadDailyTasks]
   );
 
   // Add checklist task
@@ -437,16 +639,59 @@ export default function CalendarPage() {
           setCustomTasks((prev) => prev.filter((x) => x.id !== tempId));
           setBackendEvents((prev) => [saved, ...prev]);
           loadMissed();
+          loadDailyTasks();
         }
       } catch (e) {
         delete pendingMutationsRef.current[tempId];
         setCustomTasks((prev) => prev.filter((x) => x.id !== tempId));
         toast.error(errMsg(e));
         loadMissed();
+        loadDailyTasks();
       }
     },
-    [selectedDate, loadMissed, user]
+    [selectedDate, loadMissed, loadDailyTasks, user]
   );
+
+  // Fetch fresh persisted report at click time for Copy Daily Report (FR-08, FR-10, FR-11)
+  const handleCopyReport = useCallback(async () => {
+    try {
+      const params = { date: selectedDate, action: "copy" };
+      if (effectiveEmployeeId) params.employee_id = effectiveEmployeeId;
+      const r = await api.get("/calendar/daily-tasks/report", { params });
+      const data = r.data || {};
+      if (!data.has_tasks || !data.report_text) {
+        return { ok: false, error: "No tasks recorded for this date." };
+      }
+      const copyRes = await copyTextToClipboard(data.report_text);
+      if (!copyRes.ok) {
+        return {
+          ok: false,
+          error: copyRes.error,
+          text: data.report_text,
+          whatsappUrl: data.whatsapp_url || "",
+        };
+      }
+      return { ok: true, text: data.report_text, whatsappUrl: data.whatsapp_url || "" };
+    } catch (e) {
+      return { ok: false, error: errMsg(e) };
+    }
+  }, [selectedDate, effectiveEmployeeId]);
+
+  // Fetch fresh persisted report at click time for Share on WhatsApp (FR-09, FR-10, FR-11)
+  const handleShareWhatsApp = useCallback(async () => {
+    try {
+      const params = { date: selectedDate, action: "whatsapp" };
+      if (effectiveEmployeeId) params.employee_id = effectiveEmployeeId;
+      const r = await api.get("/calendar/daily-tasks/report", { params });
+      const data = r.data || {};
+      if (!data.has_tasks || !data.report_text || !data.whatsapp_url) {
+        return { ok: false, error: "No tasks recorded for this date." };
+      }
+      return { ok: true, text: data.report_text, whatsappUrl: data.whatsapp_url };
+    } catch (e) {
+      return { ok: false, error: errMsg(e) };
+    }
+  }, [selectedDate, effectiveEmployeeId]);
 
   const handleSubmitTaskProgress = useCallback(
     async (tasksPayload) => {
@@ -464,16 +709,18 @@ export default function CalendarPage() {
         );
         loadEvents();
         loadMissed();
+        loadDailyTasks();
       } catch (e) {
         const msg = errMsg(e);
         setSubmitTaskError(msg);
         toast.error(msg);
         loadMissed();
+        loadDailyTasks();
       } finally {
         setSubmittingTasks(false);
       }
     },
-    [selectedDate, loadEvents, loadMissed]
+    [selectedDate, loadEvents, loadMissed, loadDailyTasks]
   );
 
   const handleRequestLateApproval = useCallback(
@@ -504,10 +751,12 @@ export default function CalendarPage() {
     [selectedDate, loadSubmissions, loadMissed]
   );
 
-  // Navigation & Mini-calendar selection (retains active filters & syncs anchor)
+  // Navigation & date selection: expands Tasks & Action Checklist panel per PRD 5.1
   const handleSelectDate = useCallback((dateKey) => {
     setSelectedDate(dateKey);
     setAnchor(dateKey);
+    setRightPanelOpen(true);
+    setRightPanelTab("checklist");
     setMobileSidebarOpen(false);
   }, []);
 
@@ -656,6 +905,7 @@ export default function CalendarPage() {
     onResetFilters: handleResetFilters,
     hasActiveFilters,
     metaTypes: meta?.types,
+    metaStatuses: meta?.statuses,
   };
 
   const sharedViewProps = {
@@ -895,17 +1145,30 @@ export default function CalendarPage() {
                   <ActionChecklist
                     tasks={checklistTasks}
                     selectedDate={selectedDate}
-                    submissionData={submissionData}
+                    submissionData={effectiveSubmissionData}
                     reportState={reportState}
-                    missedTasks={missedStatus.missed_tasks}
-                    lateApprovals={missedStatus.approvals}
+                    missedTasks={isViewingOwn ? missedStatus.missed_tasks : []}
+                    lateApprovals={isViewingOwn ? missedStatus.approvals : []}
                     submitting={submittingTasks}
                     submitError={submitTaskError}
                     onToggleComplete={handleToggleComplete}
+                    onStatusChange={handleStatusChange}
                     onUpdateMetric={handleUpdateMetric}
                     onAddTask={handleAddChecklistTask}
                     onSubmitProgress={handleSubmitTaskProgress}
                     onRequestLateApproval={handleRequestLateApproval}
+                    canSelectEmployee={dailyEmpMeta.can_select}
+                    employees={dailyEmpMeta.employees}
+                    selectedEmployeeId={effectiveEmployeeId}
+                    selectedEmployee={selectedEmployeeObj}
+                    currentUserId={user?.id}
+                    isViewingOwn={isViewingOwn}
+                    loadingDailyTasks={loadingDailyTasks}
+                    dailyTaskError={dailyTaskError}
+                    configuredStatuses={dailyTasksData.configured_statuses}
+                    onSelectEmployee={setSelectedEmployeeId}
+                    onCopyReport={handleCopyReport}
+                    onShareWhatsApp={handleShareWhatsApp}
                   />
                 ) : (
                   <DayAgendaTimeline
@@ -925,17 +1188,30 @@ export default function CalendarPage() {
               <ActionChecklist
                 tasks={checklistTasks}
                 selectedDate={selectedDate}
-                submissionData={submissionData}
+                submissionData={effectiveSubmissionData}
                 reportState={reportState}
-                missedTasks={missedStatus.missed_tasks}
-                lateApprovals={missedStatus.approvals}
+                missedTasks={isViewingOwn ? missedStatus.missed_tasks : []}
+                lateApprovals={isViewingOwn ? missedStatus.approvals : []}
                 submitting={submittingTasks}
                 submitError={submitTaskError}
                 onToggleComplete={handleToggleComplete}
+                onStatusChange={handleStatusChange}
                 onUpdateMetric={handleUpdateMetric}
                 onAddTask={handleAddChecklistTask}
                 onSubmitProgress={handleSubmitTaskProgress}
                 onRequestLateApproval={handleRequestLateApproval}
+                canSelectEmployee={dailyEmpMeta.can_select}
+                employees={dailyEmpMeta.employees}
+                selectedEmployeeId={effectiveEmployeeId}
+                selectedEmployee={selectedEmployeeObj}
+                currentUserId={user?.id}
+                isViewingOwn={isViewingOwn}
+                loadingDailyTasks={loadingDailyTasks}
+                dailyTaskError={dailyTaskError}
+                configuredStatuses={dailyTasksData.configured_statuses}
+                onSelectEmployee={setSelectedEmployeeId}
+                onCopyReport={handleCopyReport}
+                onShareWhatsApp={handleShareWhatsApp}
               />
             </div>
           )}
@@ -952,6 +1228,7 @@ export default function CalendarPage() {
             setDlg(null);
             loadEvents();
             loadMissed();
+            loadDailyTasks();
           }}
         />
       )}

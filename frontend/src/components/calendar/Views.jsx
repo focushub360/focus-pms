@@ -367,6 +367,7 @@ export function AgendaView({
   events,
   onOpen,
   onNew,
+  onSelectDate,
   dateFrom,
   dateTo,
   colorMode = "type",
@@ -423,7 +424,11 @@ export function AgendaView({
         return (
           <div key={k} className="flex flex-col sm:flex-row gap-3 sm:gap-5 px-4 sm:px-5 py-4">
             {/* Left Date Badge */}
-            <div className="w-36 shrink-0 flex items-start gap-2.5">
+            <button
+              type="button"
+              onClick={() => onSelectDate?.(k)}
+              className="w-36 shrink-0 flex items-start gap-2.5 text-left cursor-pointer hover:opacity-80 transition-opacity"
+            >
               <div
                 className={`w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold shrink-0 ${
                   isToday ? "bg-[#1A73E8] text-white" : "bg-slate-100 text-slate-700"
@@ -439,7 +444,7 @@ export function AgendaView({
                   {label(k, { month: "short", year: "numeric" })}
                 </div>
               </div>
-            </div>
+            </button>
 
             {/* Right Chronological Activities */}
             <div className="flex-1 space-y-2">

@@ -84,6 +84,8 @@ export default function CommandCenter({ embedded = false }) {
   const [projModal, setProjModal] = useState({ open: false, project: null });
   const [oppModal, setOppModal] = useState({ open: false, opp: null });
 
+  const canExec = hasAnyPerm(user, ["MANAGEMENT_BOARD_VIEW", "HOD_VIEW", "SYSTEM_ADMIN", "MIS_REPORT_VIEW"]);
+  const canFilterEmployees = data?.can_filter_employees ?? canExec;
   const canWriteProj = hasAnyPerm(user, ["MANAGEMENT_BOARD_VIEW", "HOD_VIEW", "SYSTEM_ADMIN", "SALES_OPPORTUNITY_MANAGE", "TARGETS_CONFIGURE"]);
   const canEdit = canEditArchive(user);
 
@@ -230,7 +232,7 @@ export default function CommandCenter({ embedded = false }) {
             </div>
             {(!embedded || presentation) && (
               <h1 className="text-xl sm:text-2xl lg:text-3xl font-extrabold tracking-tight mt-1 bg-gradient-to-r from-[#262262] via-[#264494] to-[#4F46E5] bg-clip-text text-transparent">
-                Executive Revenue &amp; KPI Intelligence
+                {canFilterEmployees ? "Executive Revenue & KPI Intelligence" : "Revenue & KPI Intelligence"}
               </h1>
             )}
           </div>
@@ -266,17 +268,19 @@ export default function CommandCenter({ embedded = false }) {
               </select>
             </div>
 
-            <select
-              value={empId}
-              onChange={(e) => setEmpId(e.target.value)}
-              className="bg-white border border-slate-200/90 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-800 shadow-2xs focus:outline-none cursor-pointer"
-              data-testid="cc-filter-employee"
-            >
-              <option value="">All Team Members</option>
-              {(data?.employees || []).map((e) => (
-                <option key={e.id} value={e.id}>{e.name}</option>
-              ))}
-            </select>
+            {canFilterEmployees && (
+              <select
+                value={empId}
+                onChange={(e) => setEmpId(e.target.value)}
+                className="bg-white border border-slate-200/90 rounded-xl px-3 py-1.5 text-xs font-semibold text-slate-800 shadow-2xs focus:outline-none cursor-pointer"
+                data-testid="cc-filter-employee"
+              >
+                <option value="">All Team Members</option>
+                {(data?.employees || []).map((e) => (
+                  <option key={e.id} value={e.id}>{e.name}</option>
+                ))}
+              </select>
+            )}
 
             <button
               onClick={load}
@@ -732,7 +736,7 @@ export default function CommandCenter({ embedded = false }) {
                 </Panel>
 
                 <Panel
-                  title="Sales & KPI Team Leaderboard"
+                  title={canFilterEmployees ? "Sales & KPI Team Leaderboard" : "My Sales & KPI Summary"}
                   className="xl:col-span-6"
                   right={
                     <div className="flex gap-1.5 text-[10px]">

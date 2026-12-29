@@ -23,7 +23,7 @@ const ALL_TYPES = [
   "Reminder",
 ];
 
-const STATUS_OPTIONS = ["All", "Planned", "Completed", "Cancelled"];
+const DEFAULT_STATUSES = ["Planned", "In Progress", "Pending", "On Hold", "Completed", "Cancelled"];
 
 export default function CalendarSidebar({
   anchor,
@@ -57,6 +57,7 @@ export default function CalendarSidebar({
   onResetFilters,
   hasActiveFilters,
   metaTypes = ALL_TYPES,
+  metaStatuses = DEFAULT_STATUSES,
 }) {
   const [teamOpen, setTeamOpen] = useState(true);
   const [filtersOpen, setFiltersOpen] = useState(true);
@@ -321,7 +322,7 @@ export default function CalendarSidebar({
                 className="fe-input !py-1.5 !text-xs bg-slate-50/70"
                 data-testid="cal-status-select"
               >
-                {STATUS_OPTIONS.map((s) => (
+                {["All", ...(metaStatuses?.length ? metaStatuses : DEFAULT_STATUSES)].map((s) => (
                   <option key={s} value={s}>
                     {s === "All" ? "All Statuses" : s}
                   </option>
