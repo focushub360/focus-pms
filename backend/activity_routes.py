@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import io
 import re
+from urllib.parse import quote
 import uuid
 from datetime import date, datetime, time, timedelta
 from typing import Optional
@@ -19,7 +20,7 @@ from core import audit, db, now_iso
 router = APIRouter(prefix="/api")
 IST = ZoneInfo("Asia/Kolkata")
 TYPES = ["Meeting", "Customer Meeting", "Sales Call", "Follow-up", "Task", "Project Deadline", "Reminder", "Appointment"]
-STATUSES = ["Planned", "Completed", "Cancelled"]
+STATUSES = ["Planned", "In Progress", "Pending", "On Hold", "Completed", "Cancelled"]
 
 
 def timeof_ist(iso: str) -> str:
@@ -89,6 +90,8 @@ async def _users_lookup() -> tuple[list[dict], dict[str, dict]]:
                 "department": 1,
                 "team": 1,
                 "designation": 1,
+                "reporting_manager_id": 1,
+                "data_visibility": 1,
                 "is_active": 1,
                 "is_archived": 1,
                 "is_super_admin": 1,
@@ -743,6 +746,11 @@ async def update_task_progress(eid: str, payload: TaskProgressIn, user: dict = D
     ts = now_iso()
     up = {"updated_at": ts}
     if payload.status:
+        if payload.status not in STATUSES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid status. Allowed: {', '.join(STATUSES)}",
+            )
         up["status"] = payload.status
         if payload.status == "Completed":
             up["completed_at"] = old.get("completed_at") or ts
@@ -1558,3 +1566,384 @@ async def reopen_submitted_report(
     })
     await audit(user, "CALENDAR_REPORT_REOPENED", "daily_calendar_report", f"{emp_id}:{activity_date}", details={"comments": comments})
     return await _get_date_report_state(emp_id, activity_date)
+
+
+# ──────────────── DAILY TASK REPORT: ROLE-SCOPED VIEW, COPY & WHATSAPP SHARING ────────────────
+CORE_REPORT_STATUSES = ("Completed", "In Progress", "Pending", "On Hold")
+
+
+def daily_report_role_scope(user: dict) -> str:
+    """Resolve the employee-visibility scope for Daily Task Reports."""
+    if is_super_admin(user):
+        return "ALL"
+    dv = (user.get("data_visibility") or "").strip().upper()
+    if has_permission(user, "MANAGEMENT_BOARD_VIEW"):
+        if dv in ("DEPARTMENT", "TEAM", "OWN"):
+            return dv
+        return "ALL"
+    if has_permission(user, "HOD_VIEW"):
+        if dv == "ALL":
+            return "ALL"
+        if dv == "TEAM":
+            return "TEAM"
+        return "DEPARTMENT"
+    return "OWN"
+
+
+def can_select_daily_report_employees(user: dict) -> bool:
+    """Only Super Admin, HOD and Management can see/use the employee selector."""
+    return bool(
+        is_super_admin(user)
+        or has_permission(user, "HOD_VIEW")
+        or has_permission(user, "MANAGEMENT_BOARD_VIEW")
+    )
+
+
+def _reporting_subtree_ids(manager_id: str, users: list[dict]) -> set[str]:
+    """Collect direct and indirect report user IDs under `manager_id` safely (cycle-proof)."""
+    children: dict[str, list[str]] = {}
+    for u in users:
+        mid = u.get("reporting_manager_id")
+        if mid:
+            children.setdefault(mid, []).append(u["id"])
+    visited: set[str] = set()
+    stack = list(children.get(manager_id, []))
+    while stack:
+        uid = stack.pop()
+        if uid in visited:
+            continue
+        visited.add(uid)
+        stack.extend(children.get(uid, []))
+    return visited
+
+
+def _public_employee(u: dict) -> dict:
+    return {
+        "id": u["id"],
+        "name": u.get("name") or "",
+        "department": u.get("department") or "",
+        "team": u.get("team") or "",
+        "designation": u.get("designation") or "",
+        "is_super_admin": bool(u.get("is_super_admin")),
+    }
+
+
+async def _allowed_daily_report_users(user: dict) -> tuple[bool, str, list[dict], set[str], dict[str, dict]]:
+    """Return (can_select, role_scope, allowed_employees_sorted, allowed_ids, umap)."""
+    active_people, umap = await _users_lookup()
+    can_select = can_select_daily_report_employees(user)
+    role_scope = daily_report_role_scope(user)
+    self_id = user["id"]
+
+    if not can_select or role_scope == "OWN":
+        self_doc = umap.get(self_id) or user
+        sub_ids = _reporting_subtree_ids(self_id, active_people) if can_select else set()
+        allowed_ids = {self_id, *sub_ids}
+        employees = [_public_employee(self_doc)]
+        if sub_ids:
+            extra = [_public_employee(u) for u in active_people if u["id"] in sub_ids and u["id"] != self_id]
+            employees.extend(extra)
+            employees.sort(key=lambda e: e["name"].lower())
+        return can_select, role_scope, employees, allowed_ids, umap
+
+    if role_scope == "ALL":
+        allowed_ids = {u["id"] for u in active_people} | {self_id}
+        employees = [_public_employee(u) for u in active_people]
+        if self_id not in {e["id"] for e in employees}:
+            employees.append(_public_employee(umap.get(self_id) or user))
+            employees.sort(key=lambda e: e["name"].lower())
+        return True, role_scope, employees, allowed_ids, umap
+
+    sub_ids = _reporting_subtree_ids(self_id, active_people)
+    my_dept = (user.get("department") or "").strip().lower()
+    my_team = (user.get("team") or "").strip().lower()
+    allowed_ids: set[str] = {self_id, *sub_ids}
+    for u in active_people:
+        if role_scope == "DEPARTMENT":
+            if my_dept and (u.get("department") or "").strip().lower() == my_dept:
+                allowed_ids.add(u["id"])
+        elif role_scope == "TEAM":
+            if my_team and (u.get("team") or "").strip().lower() == my_team:
+                allowed_ids.add(u["id"])
+
+    employees = [_public_employee(u) for u in active_people if u["id"] in allowed_ids]
+    if self_id not in {e["id"] for e in employees}:
+        employees.append(_public_employee(umap.get(self_id) or user))
+    employees.sort(key=lambda e: e["name"].lower())
+    return True, role_scope, employees, allowed_ids, umap
+
+
+def _is_task_doc(doc: dict) -> bool:
+    return doc.get("activity_type") == "Task" or (
+        doc.get("metric_target") is not None
+    )
+
+
+def _task_due_label(doc: dict) -> str:
+    tf = (doc.get("timeframe") or "").strip()
+    if tf:
+        return tf
+    dd = (doc.get("due_date") or "").strip()
+    dt = (doc.get("due_time") or "").strip()
+    if dd and dt:
+        return f"{dd} {dt}"
+    if dt:
+        d = (doc.get("calendar_date") or "").strip()[:10] or _fmt_ist_date(doc)
+        return f"{d} {dt}".strip()
+    if not doc.get("all_day") and doc.get("start_at"):
+        d = _fmt_ist_date(doc)
+        tm = _fmt_ist_time(doc.get("start_at"), False)
+        return f"{d} {tm}".strip()
+    return dd
+
+
+def _task_remarks(doc: dict) -> str:
+    target_note = (doc.get("target_note") or "").strip()
+    notes = (doc.get("notes") or "").strip()
+    outcome = (doc.get("outcome") or "").strip()
+    base = target_note or notes
+    if notes and target_note and notes.lower() not in target_note.lower() and target_note.lower() not in notes.lower():
+        base = f"{notes} | {target_note}"
+    if outcome and outcome.lower() not in base.lower():
+        return f"{base} | Outcome: {outcome}" if base else outcome
+    return base
+
+
+def _build_daily_report_summary(tasks: list[dict], configured_statuses: list[str]) -> dict:
+    status_counts: dict[str, int] = {}
+    for t in tasks:
+        st = (t.get("status") or "").strip() or "Unspecified"
+        status_counts[st] = status_counts.get(st, 0) + 1
+
+    # Preserve configured status order first, then any extra statuses present on saved tasks
+    ordered_statuses = list(configured_statuses)
+    for st in status_counts:
+        if st not in ordered_statuses:
+            ordered_statuses.append(st)
+
+    core_counts = {st: status_counts.get(st, 0) for st in CORE_REPORT_STATUSES}
+    other_counts = {
+        st: count for st, count in status_counts.items() if st not in CORE_REPORT_STATUSES and count > 0
+    }
+    return {
+        "total": len(tasks),
+        "status_counts": status_counts,
+        "core_counts": core_counts,
+        "other_counts": other_counts,
+        "configured_statuses": ordered_statuses,
+    }
+
+
+def _format_daily_work_report(
+    *,
+    date_str: str,
+    employee: dict,
+    tasks: list[dict],
+    summary: dict,
+    report_state: Optional[dict] = None,
+) -> str:
+    if not tasks:
+        return ""
+    emp_name = (employee.get("name") or "").strip() or "Employee"
+    emp_dept = (employee.get("department") or "").strip()
+    lines = [
+        "DAILY WORK REPORT",
+        f"Date: {date_str}",
+        f"Employee: {emp_name}",
+    ]
+    if emp_dept:
+        lines.append(f"Department: {emp_dept}")
+    rs = (report_state or {}).get("status")
+    if rs and rs in ("Draft", "Deadline Missed", "Approval Requested", "Rejected"):
+        lines.append(f"Report Status: {rs} (Unsubmitted)")
+    elif rs:
+        lines.append(f"Report Status: {rs}")
+    lines.append("")
+
+    for idx, t in enumerate(tasks, start=1):
+        title = (t.get("title") or "").strip() or "Untitled Task"
+        status = (t.get("status") or "").strip() or "Unspecified"
+        remarks = (t.get("remarks") or "").strip() or "No remarks added"
+        due = (t.get("due_label") or "").strip()
+        lines.append(f"{idx}. {title} – {status}")
+        lines.append(f"   Progress / Remarks: {remarks}")
+        if due:
+            lines.append(f"   Due: {due}")
+        lines.append("")
+
+    core = summary.get("core_counts") or {}
+    other = summary.get("other_counts") or {}
+    lines.append("SUMMARY")
+    lines.append(f"Total tasks: {summary.get('total', len(tasks))}")
+    lines.append(
+        f"Completed: {core.get('Completed', 0)} | "
+        f"In Progress: {core.get('In Progress', 0)} | "
+        f"Pending: {core.get('Pending', 0)} | "
+        f"On Hold: {core.get('On Hold', 0)}"
+    )
+    if other:
+        other_str = ", ".join(f"{k}: {v}" for k, v in other.items())
+        lines.append(f"Other statuses: {other_str}")
+    lines.append("")
+    lines.append("Generated from Focus Engineering TaskBoard PMS.")
+    return "\n".join(lines)
+
+
+async def _load_daily_tasks_payload(
+    user: dict,
+    date_str: str,
+    employee_id: Optional[str] = None,
+) -> dict:
+    try:
+        d = date.fromisoformat((date_str or "")[:10])
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid date format. Expected YYYY-MM-DD.")
+    norm_date = d.isoformat()
+
+    can_select, role_scope, _, allowed_ids, umap = await _allowed_daily_report_users(user)
+    target_uid = (employee_id or "").strip() or user["id"]
+
+    if target_uid not in allowed_ids:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not authorised to view tasks or generate reports for this employee.",
+        )
+
+    target_emp = _public_employee(umap.get(target_uid) or (user if target_uid == user["id"] else {"id": target_uid, "name": "Employee"}))
+
+    rs_iso, re_iso = ist_dt(d, 0, 0), ist_dt(d + timedelta(days=1), 0, 0)
+    raw_rows = [
+        x async for x in db.activities.find(
+            {
+                "assigned_to": target_uid,
+                "is_deleted": {"$ne": True},
+                "$or": [
+                    {"calendar_date": norm_date},
+                    {"start_at": {"$gte": rs_iso, "$lt": re_iso}},
+                ],
+            },
+            {"_id": 0},
+        )
+    ]
+
+    tasks: list[dict] = []
+    seen_ids: set[str] = set()
+    for doc in raw_rows:
+        did = doc.get("id")
+        if did in seen_ids:
+            continue
+        if not _is_task_doc(doc):
+            continue
+        if _date_of_activity(doc) != norm_date:
+            continue
+        seen_ids.add(did)
+        enriched = _enrich_event(doc, umap)
+        remarks = _task_remarks(doc)
+        due_label = _task_due_label(doc)
+        tasks.append({
+            **enriched,
+            "remarks": remarks,
+            "due_label": due_label,
+            "last_updated_at": doc.get("updated_at") or doc.get("created_at"),
+        })
+
+    tasks.sort(
+        key=lambda t: (
+            1 if (t.get("status") or "") == "Completed" else 0,
+            t.get("start_at") or "",
+            (t.get("title") or "").lower(),
+        )
+    )
+
+    # Configured statuses from PMS + any saved status present on records
+    summary = _build_daily_report_summary(tasks, STATUSES)
+    report_state = await _get_date_report_state(target_uid, norm_date)
+    subs = [
+        s async for s in db.daily_task_submissions.find(
+            {"user_id": target_uid, "date": norm_date},
+            {"_id": 0},
+        ).sort("submitted_at", -1)
+    ]
+    report_text = _format_daily_work_report(
+        date_str=norm_date,
+        employee=target_emp,
+        tasks=tasks,
+        summary=summary,
+        report_state=report_state,
+    )
+    whatsapp_url = f"https://wa.me/?text={quote(report_text, safe='')}" if report_text else ""
+
+    return {
+        "date": norm_date,
+        "employee": target_emp,
+        "can_select": can_select,
+        "role_scope": role_scope,
+        "is_own": target_uid == user["id"],
+        "configured_statuses": summary["configured_statuses"],
+        "tasks": tasks,
+        "has_tasks": len(tasks) > 0,
+        "summary": summary,
+        "report_state": report_state,
+        "latest_submission": subs[0] if subs else None,
+        "submission_history": subs,
+        "report_text": report_text,
+        "whatsapp_url": whatsapp_url,
+    }
+
+
+@router.get("/calendar/daily-tasks/employees")
+async def list_daily_task_employees(user: dict = Depends(get_current_user)):
+    """Return authorised employees for the Calendar Tasks & Action Checklist selector."""
+    can_select, role_scope, employees, _, _ = await _allowed_daily_report_users(user)
+    return {
+        "can_select": can_select,
+        "role_scope": role_scope,
+        "default_employee_id": user["id"],
+        "employees": employees,
+    }
+
+
+@router.get("/calendar/daily-tasks")
+async def get_daily_tasks(
+    date: str,
+    employee_id: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    """Fetch saved daily tasks, statuses, summary and report state for a date and authorised employee."""
+    return await _load_daily_tasks_payload(user, date, employee_id)
+
+
+@router.get("/calendar/daily-tasks/report")
+async def generate_daily_task_report(
+    date: str,
+    employee_id: Optional[str] = None,
+    action: Optional[str] = None,
+    user: dict = Depends(get_current_user),
+):
+    """Generate the latest saved daily work report for Copy or WhatsApp sharing."""
+    payload = await _load_daily_tasks_payload(user, date, employee_id)
+    act = (action or "").strip().lower()
+    if act in ("copy", "whatsapp") and payload["has_tasks"]:
+        await audit(
+            user,
+            "DAILY_TASK_REPORT_COPIED" if act == "copy" else "DAILY_TASK_REPORT_WHATSAPP_OPENED",
+            "daily_task_report",
+            f"{payload['employee']['id']}:{payload['date']}",
+            details={
+                "date": payload["date"],
+                "employee_id": payload["employee"]["id"],
+                "employee_name": payload["employee"]["name"],
+                "total_tasks": payload["summary"]["total"],
+                "channel": act,
+                "delivery_confirmed": False,
+            },
+        )
+    return {
+        "date": payload["date"],
+        "employee": payload["employee"],
+        "has_tasks": payload["has_tasks"],
+        "summary": payload["summary"],
+        "report_state": payload["report_state"],
+        "report_text": payload["report_text"],
+        "whatsapp_url": payload["whatsapp_url"],
+    }

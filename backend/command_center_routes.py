@@ -350,9 +350,18 @@ async def executive_command_center(
     month: Optional[str] = None,
     quarter: Optional[str] = None,
     employee_id: Optional[str] = None,
-    user: dict = Depends(require_any_permission(*EXEC_PERMS)),
+    user: dict = Depends(get_current_user),
 ):
-    """Unified real-time executive revenue, 3D funnel, projects in hand, pipeline & analytics."""
+    """Unified real-time revenue, 3D funnel, projects in hand, pipeline & analytics.
+    Executive/HOD/MIS/Admin roles see full team scope with employee filtering.
+    Regular employees see the same Command Center dashboard strictly scoped to their own data.
+    """
+    is_exec = bool(user.get("is_super_admin")) or any(has_permission(user, p) for p in EXEC_PERMS)
+    if not is_exec:
+        if employee_id and employee_id.strip() and employee_id.strip() != user["id"]:
+            raise HTTPException(status_code=403, detail="You can only view your own dashboard data")
+        employee_id = user["id"]
+
     s, e = period_range(fy_code, month, quarter)
     fs, fe = period_range(fy_code)
     months = fy_months(fy_code)
@@ -432,7 +441,13 @@ async def executive_command_center(
 
     # Projects in Hand (Design, Execution, Commissioning, Completed, On Hold)
     proj_flt: dict = {"is_archived": {"$ne": True}}
-    if employee_id:
+    if not is_exec:
+        proj_flt["$or"] = [
+            {"project_manager_id": user["id"]},
+            {"primary_owner_id": user["id"]},
+            {"created_by": user["id"]},
+        ]
+    elif employee_id:
         proj_flt["project_manager_id"] = employee_id
     projects = [p async for p in db.projects.find(proj_flt, {"_id": 0}).sort("created_at", -1)]
     proj_stages = {}
@@ -462,10 +477,15 @@ async def executive_command_center(
     )
     outstanding_total = round(max(invoiced_total - collected_total, 0.0), 2)
 
-    # Targets & Growth comparison
-    dept_target_doc = await db.targets.find_one({"user_id": "DEPARTMENT", "fy_code": fy_code}, {"_id": 0}) or {}
+    # Targets & Growth comparison (use employee target when scoped to own/single employee)
+    target_key = employee_id if (employee_id and not is_exec) else "DEPARTMENT"
+    dept_target_doc = await db.targets.find_one({"user_id": target_key, "fy_code": fy_code}, {"_id": 0}) or {}
     dept_monthly_targets = dept_target_doc.get("monthly_targets") or {}
-    annual_target = dept.get("department_target_inr") or 0.0
+    annual_target = (
+        float(dept_target_doc.get("sales_target_inr") or 0.0)
+        if not is_exec
+        else (dept.get("department_target_inr") or 0.0)
+    )
     if month and month in months:
         period_target = float(dept_monthly_targets.get(month) or (annual_target / 12.0 if annual_target else 0.0))
     elif quarter in ("Q1", "Q2", "Q3", "Q4"):
@@ -734,6 +754,8 @@ async def executive_command_center(
             },
         },
         "employees": [{"id": r["user_id"], "name": r["name"]} for r in dept["rows"]],
+        "can_filter_employees": is_exec,
+        "scope": "ALL" if is_exec else "OWN",
         "stages": STAGES,
         "project_stages": list(PROJECT_STAGES),
         "generated_at": now_str,

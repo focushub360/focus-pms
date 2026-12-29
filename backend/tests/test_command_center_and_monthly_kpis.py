@@ -338,9 +338,14 @@ async def run_tests():
 
     transport = httpx.ASGITransport(app=srv_mod.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. RBAC: regular contributor blocked from Executive Command Center
+        # 1. RBAC: regular contributor gets Command Center strictly scoped to own data, blocked from others
         r = await client.get("/api/command-center/executive", headers=H(tok["kriti"]))
-        assert r.status_code == 403, f"Expected 403 for contributor, got {r.status_code}"
+        assert r.status_code == 200, f"Expected 200 (own-scoped) for contributor, got {r.status_code}"
+        r_data = r.json()
+        assert r_data["scope"] == "OWN" and r_data["can_filter_employees"] is False
+        assert {e["id"] for e in r_data["employees"]} <= {"u-kriti"}
+        r_other = await client.get("/api/command-center/executive?employee_id=u-dj", headers=H(tok["kriti"]))
+        assert r_other.status_code == 403, f"Expected 403 for cross-user access, got {r_other.status_code}"
 
         # 2. Create Hot / Warm / Cold Leads & PATCH temperature
         r1 = await client.post("/api/leads", headers=H(tok["kriti"]), json={
